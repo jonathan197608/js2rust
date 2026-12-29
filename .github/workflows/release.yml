@@ -3,12 +3,18 @@ name: release
 # 只由 tag 驱动：推一个 `vX.Y.Z`，四个包按依赖顺序发布到 crates.io。
 # 版本号是唯一真源 —— 在 Cargo.toml 的 [workspace.package].version，
 # tag 只是「我现在要发它」，两者不一致直接失败，绝不自动改版本。
+
 on:
   push:
     tags: ["v*.*.*"]
 
 permissions:
   contents: write
+
+# 同一 tag 只允许一次发布在跑；重跑不会与上一次并发。
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,7 +37,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: token 必须在位
+        run: |
+          set -euo pipefail
+          # 缺 secret 时立刻说清楚，不让 cargo 报一句含糊的 "no token found"
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::仓库 secret CARGO_REGISTRY_TOKEN 未配置（Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+          echo "token 已注入（长度 ${#CARGO_REGISTRY_TOKEN}，不打印内容）"
+
       - name: tag 与 Cargo.toml 版本必须一致
+        id: ver
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
@@ -42,6 +59,7 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME 与 Cargo.toml 版本 $ver 不一致（版本号是唯一真源）"
             exit 1
           fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
 
       - name: 发布前把质量门再跑一遍
         run: |
@@ -51,18 +69,57 @@ jobs:
           cargo test --workspace
           cargo run -p js2rust-audit
 
-      - name: 发布（依赖顺序，等索引就绪）
+      - name: 发布（依赖顺序，等索引真就绪）
         run: |
           set -euo pipefail
+
+          # crates.io sparse 索引路径：<=2 字符用长度当目录，3 字符用首字母，其余前 4 字符分两层
+          index_path() {
+            n="$1"; l=${#n}
+            if [ "$l" -le 2 ]; then echo "$l/$n"
+            elif [ "$l" -eq 3 ]; then echo "3/${n:0:1}/$n"
+            else echo "${n:0:2}/${n:2:2}/$n"; fi
+          }
+
+          # 索引里已经有这个版本 = 已发布（幂等判定的唯一依据）
+          published() {
+            body=$(curl -fsS --max-time 20 "https://index.crates.io/$(index_path "$1")" 2>/dev/null) || return 1
+            case "$body" in
+              *"\"vers\":\"$2\""*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # 单纯 sleep 不可靠：索引刷出可能几十秒也可能两三分钟，这里轮询到真的出现为止
+          wait_index() {
+            for i in $(seq 1 60); do
+              if published "$1" "$2"; then echo "索引就绪：$1 $2（约 $((i * 10))s）"; return 0; fi
+              sleep 10
+            done
+            echo "::error::等索引超时：$1 $2"; return 1
+          }
+
+          publish_one() {
+            crate="$1"; ver="$2"
+            if published "$crate" "$ver"; then echo "已有 $crate $ver，跳过"; return 0; fi
+            for attempt in 1 2 3; do
+              if cargo publish -p "$crate" --token "$CARGO_REGISTRY_TOKEN"; then
+                echo "已上传 $crate $ver"; return 0
+              fi
+              # 上传成功但客户端报错（超时/网络抖动）时，重试前先查索引，避免「已存在」导致二次失败
+              if published "$crate" "$ver"; then echo "$crate $ver 实际上已上传成功"; return 0; fi
+              echo "第 $attempt 次发布 $crate 失败，等 30s 再试"
+              sleep 30
+            done
+            echo "::error::$crate 发布失败"; return 1
+          }
+
+          ver="${{ steps.ver.outputs.version }}"
           # 顺序不能改：后一个的依赖必须已经能在 crates.io 上解析到。
-          # js2rust-bridge -> js2rust -> js2rust-bridge-macro -> cargo-js2rust
           for crate in js2rust-bridge js2rust js2rust-bridge-macro cargo-js2rust; do
-            echo "== 发布 $crate =="
-            cargo publish -p "$crate" --token "$CARGO_REGISTRY_TOKEN"
-            if [ "$crate" != "cargo-js2rust" ]; then
-              echo "等 45s 让索引就绪（否则下一个包的依赖解析会 404）"
-              sleep 45
-            fi
+            echo "== $crate $ver =="
+            publish_one "$crate" "$ver"
+            wait_index "$crate" "$ver"
           done
 
       - name: 打 GitHub Release
@@ -72,15 +129,15 @@ jobs:
           name: ${{ github.ref_name }}
           generate_release_notes: true
           body: |
-            js2rust ${{ github.ref_name }}
+            js2rust ${{ steps.ver.outputs.version }}
 
             已发布到 crates.io：`js2rust` / `js2rust-bridge` / `js2rust-bridge-macro` / `cargo-js2rust`（同一条版本线）。
 
             ```toml
             [build-dependencies]
-            js2rust = "<本次 tag 去掉 v 的版本>"
+            js2rust = "${{ steps.ver.outputs.version }}"
 
             [dependencies]
-            js2rust-bridge = "<同上>"
-            js2rust-bridge-macro = "<同上>"
+            js2rust-bridge = "${{ steps.ver.outputs.version }}"
+            js2rust-bridge-macro = "${{ steps.ver.outputs.version }}"
             ```

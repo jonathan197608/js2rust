@@ -1,6 +1,6 @@
 [package]
 name = "js2rust-bridge"
-description = "运行期：内嵌 QuickJS 字节码容器（.jshb），一句话 install! 把宿主注册给 rquickjs，call() 按脚本名取结果。"
+description = "运行期：内嵌 QuickJS 字节码容器（.jshb）的读写、引擎指纹与宿主契约检查；install!/call 接 rquickjs 见 0.20.x。"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
