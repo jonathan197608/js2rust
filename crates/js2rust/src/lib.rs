@@ -2,13 +2,16 @@
 //!
 //! 两个使用面共用同一份实现（不允许出现第二份，否则 CI 与 build.rs 会给出两种结论）：
 //!
-//! - **命令行**：`cargo js2rust check|manifest|sites|report|baseline|version`；
-//! - **build.rs**：`js2rust::build::emit();` 一句话把门禁与清单接进消费方的构建。
+//! - **命令行**：`cargo js2rust check|manifest|sites|report|baseline|bundle|version`；
+//! - **build.rs**：`js2rust::build::emit();` 一句话把门禁、清单与 `.jshb` 容器接进消费方的构建。
 //!
-//! 这个 crate **不执行任何 JS**，也不生成 Rust 源码：0.5.x 时代那条「把 JS 翻译成 Rust」
-//! 的路线已废弃（旧版本已 yank）。现在只做静态检查，运行期交给 `js2rust-bridge`。
+//! 这个 crate **不执行任何 JS**：0.5.x 时代那条「把 JS 翻译成 Rust」的路线已废弃
+//! （旧版本已 yank）。现在只做静态检查 + 编译字节码，运行期交给 `js2rust-bridge`。
+//! 注意「编译字节码」不等于「执行」——`Module::declare` 只做语法与依赖解析，
+//! 语料里的顶层副作用不会在构建机上跑。
 
 pub mod build;
+pub mod bundle;
 pub mod config;
 pub mod gate;
 pub mod manifest;

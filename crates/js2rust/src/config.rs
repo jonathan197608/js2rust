@@ -173,10 +173,10 @@ pub struct Gates {
     /// G1 宿主契约。
     #[serde(default = "default_error")]
     pub host: Level,
-    /// G2 内联 GraphQL 串对 schema。
+    /// G2 内联 GraphQL 串对 schema（M1 接 schema.graphql，当前 `[PEND]`）。
     #[serde(default = "default_warn")]
     pub graphql: Level,
-    /// G3 内联 SQL：拼串、改删无 where、表名不在 `schema.sql` 里——三条都算不合。
+    /// G3 内联 SQL：只判一件事——这条 SQL 是不是拼出来的。
     #[serde(default = "default_error")]
     pub sql: Level,
     /// G4 类型债务（`any` 槽基线，只许降不许升）。
@@ -216,11 +216,14 @@ pub struct SqlCfg {
     pub allow: Vec<String>,
 }
 
-/// `[bundle]`
+/// `[bundle]` —— 内嵌字节码容器。
+///
+/// 容器文件路径是**固定**的 `$OUT_DIR/js2rust.jshb`：`include_bytes!` 里没法读配置，
+/// 路径一变宏就找不到。`out` 只决定 CLI（`cargo js2rust bundle`）默认落到哪。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
-    /// 容器输出目录（相对工作区根；`$OUT_DIR` 由 build.rs 换成真实目录）。
+    /// CLI 落盘路径（相对配置文件目录）。build.rs 永远写 `$OUT_DIR/js2rust.jshb`。
     #[serde(default = "default_bundle_out")]
     pub out: String,
     /// 是否去掉字节码里的源码文本（`strip_source`）。
@@ -229,13 +232,10 @@ pub struct Bundle {
     /// 是否去掉调试信息（`strip_debug`）。缺省保留行号：线上报错要能指到行。
     #[serde(default)]
     pub strip_debug: bool,
-    /// 条目名单：入口脚本的相对路径（相对 `[corpus].root`）。空 = 全部 routes+func。
-    #[serde(default)]
-    pub entries: Vec<String>,
 }
 
 fn default_bundle_out() -> String {
-    "$OUT_DIR/js2rust".to_string()
+    "js2rust.jshb".to_string()
 }
 
 fn default_true() -> bool {
@@ -248,7 +248,6 @@ impl Default for Bundle {
             out: default_bundle_out(),
             strip_source: true,
             strip_debug: false,
-            entries: Vec::new(),
         }
     }
 }

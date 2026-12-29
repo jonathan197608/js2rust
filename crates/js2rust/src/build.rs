@@ -1,16 +1,16 @@
 //! `build.rs` 一句话：`js2rust::build::emit();`
 //!
-//! 这一层负责六件事，缺一件清单就会陈旧或不可复现（口径照搬同族
+//! 这一层负责七件事，缺一件清单或容器就会陈旧、不可复现（口径照搬同族
 //! `js2rust-predicate/xcheck-core` 的 `build::emit`，那套已经在生产里跑了一年）：
 //!
 //! 1. **根目录推导**：从 `CARGO_MANIFEST_DIR` 向上找最近的 `[workspace]`，不硬编码 `..`；
-//! 2. **`rerun-if-changed`**：盯住语料根目录、配置、workspace 的 `Cargo.toml`；
+//! 2. **`rerun-if-changed`**：盯住配置、语料根目录、每一个被扫描的脚本、workspace 的 `Cargo.toml`；
 //! 3. **四道门在构建期跑**：error 档不合即 `panic`，构建脚本里没有比「门禁静默失效」
 //!    更贵的处理方式；
-//! 4. **写前比对**：内容不变不落盘，避免 mtime 抖动引发下游无谓重编；
-//! 5. **指纹外带**：`cargo:rustc-env=JS2RUST_MANIFEST_SHA256=…` 与
-//!    `JS2RUST_ENGINE_FP=…`，二进制里能自证；
-//! 6. **成功安静**：build script 的 stdout 会被 cargo 缓存重放，每次打一行「已更新」
+//! 4. **清单写前比对**：内容不变不落盘，避免 mtime 抖动引发下游无谓重编；
+//! 5. **容器落盘**：整片语料编成 `$OUT_DIR/js2rust.jshb`（编译不执行，见 `bundle` 模块）；
+//! 6. **指纹外带**：`cargo:rustc-env` 注入清单摘要、容器摘要与引擎指纹，二进制里能自证；
+//! 7. **成功安静**：build script 的 stdout 会被 cargo 缓存重放，每次打一行「已更新」
 //!    只会误导；只有零语料才发 `cargo:warning`。
 
 use std::path::{Path, PathBuf};
@@ -60,6 +60,14 @@ pub struct Summary {
     pub files: usize,
     pub sha256: String,
     pub changed: bool,
+    /// 容器落盘路径（`$OUT_DIR/js2rust.jshb`）。
+    pub bundle_path: PathBuf,
+    /// 容器字节的 sha256（编译期变量 `JS2RUST_BUNDLE_SHA256` 的值）。
+    pub bundle_sha256: String,
+    /// 容器里的脚本数。
+    pub bundle_entries: usize,
+    /// 全部字节码的原始大小。
+    pub bundle_qbc_bytes: usize,
 }
 
 /// 生成参数，缺省全部从 cargo 环境变量推导。
@@ -148,6 +156,14 @@ impl Options {
                 scanned.failures.len()
             ));
         }
+        // 逐文件声明监视：cargo 只盯路径的 mtime，目录里某个深层文件改动不一定能唤醒
+        // build script，漏了就会拿旧字节码跑新旧源码。
+        for unit in &scanned.units {
+            println!(
+                "cargo:rerun-if-changed={}",
+                corpus.join(&unit.rel).display()
+            );
+        }
 
         let gates = gate::run(&config, &scanned);
         let mut blocked = String::new();
@@ -193,17 +209,27 @@ impl Options {
                 corpus.display()
             );
         }
+
+        // 容器：与清单同一份扫描结果，避免「清单说 100 个文件、容器里 99 个」。
+        let bundle_path = self.out.with_file_name(crate::bundle::FILE_NAME);
+        let (built, bundle_digest) = crate::bundle::write(&config, &scanned, &bundle_path)?;
+
         println!("cargo:rustc-env={SHA_ENV}={digest}");
         println!(
             "cargo:rustc-env={ENGINE_ENV}={}",
             js2rust_bridge::engine_fingerprint_hex()
         );
+        println!("cargo:rustc-env={}={bundle_digest}", crate::bundle::SHA_ENV);
 
         Ok(Summary {
             path: self.out.clone(),
             files: scanned.units.len(),
             sha256: digest,
             changed,
+            bundle_path,
+            bundle_sha256: bundle_digest,
+            bundle_entries: built.entries,
+            bundle_qbc_bytes: built.qbc_bytes,
         })
     }
 }

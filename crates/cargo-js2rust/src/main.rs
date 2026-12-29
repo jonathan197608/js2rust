@@ -12,6 +12,7 @@
 //! | `sites` | 列出内联 GraphQL / SQL 站点（迁移排查用） | 0 |
 //! | `report` | 出 Markdown 体检报告（贴 PR 用） | 0 |
 //! | `baseline` | 重写 G4 的类型债务基线 | 0 |
+//! | `bundle` | 编出 `.jshb` 字节码容器（整片语料一次编完） | 0 |
 //! | `version` | 版本 + 配置指纹 + 引擎指纹 | 0 |
 
 use std::path::PathBuf;
@@ -65,6 +66,14 @@ enum Command {
     Baseline {
         #[arg(long, default_value = "js2rust.toml")]
         config: PathBuf,
+    },
+    /// 编出字节码容器（整片语料一次编完，不执行 JS）
+    Bundle {
+        #[arg(long, default_value = "js2rust.toml")]
+        config: PathBuf,
+        /// 落盘路径；不给则用配置里的 `[bundle].out`（相对配置文件目录）
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// 版本与两个指纹
     Version {
@@ -157,6 +166,29 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Baseline { config } => {
             let path = js2rust::write_baseline(&config)?;
             println!("基线已写：{}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Bundle { config, out } => {
+            let config = Config::load(&config)?;
+            let scanned = scan::scan(&config);
+            if !scanned.failures.is_empty() {
+                return Err(format!(
+                    "{} 个文件解析失败（先修源码）：\n  {}",
+                    scanned.failures.len(),
+                    scanned.failures.join("\n  ")
+                ));
+            }
+            let path = out.unwrap_or_else(|| config.base().join(&config.bundle.out));
+            let (built, digest) = js2rust::bundle::write(&config, &scanned, &path)?;
+            println!(
+                "容器已写：{}（{} 个脚本 / 字节码 {} 字节 / 容器 {} 字节）",
+                path.display(),
+                built.entries,
+                built.qbc_bytes,
+                built.bytes.len()
+            );
+            println!("容器 sha256 {digest}");
+            println!("引擎指纹 {}", js2rust::engine_fingerprint_hex());
             Ok(ExitCode::SUCCESS)
         }
         Command::Version { config } => {

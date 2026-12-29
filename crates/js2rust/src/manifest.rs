@@ -3,7 +3,7 @@
 //! 格式（沿用 `js2rust-predicate/xcheck` 的三件套口径，便于团队里两套工具用同一套读法）：
 //!
 //! ```text
-//! # js2rust-manifest v1 crate=0.20.0 check=<配置指纹> engine=<引擎指纹> sha256=<正文摘要>
+//! # js2rust-manifest v1 crate=<version> check=<配置指纹> engine=<引擎指纹> sha256=<正文摘要>
 //! routes/a.js
 //! func/b.js
 //! ...
@@ -136,7 +136,10 @@ mod tests {
         let mut lines = text.lines();
         let head = lines.next().expect("头行");
         assert!(head.starts_with(HEAD), "{head}");
-        assert!(head.contains("crate=0.20.0"), "{head}");
+        assert!(
+            head.contains(&format!("crate={}", env!("CARGO_PKG_VERSION"))),
+            "{head}"
+        );
         assert!(head.contains("engine="), "{head}");
         assert_eq!(lines.count(), 2, "两个文件两行");
     }

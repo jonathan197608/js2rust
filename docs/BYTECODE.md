@@ -10,23 +10,48 @@
   任一不同，同一份源码编出的 `.qbc` 就可能读不了。所以容器头里必须有引擎指纹，
   运行期先比指纹再读。
 
-## 三个已经踩到的坑
+## 已经实测确认的四件事
 
-1. **`Module::write` 在 rquickjs 0.14 挂在 `Module<Evaluated>` 上**
-   ⇒ 想拿字节码，可能必须先把模块 `eval()`，而 `eval()` 会**真的执行顶层代码**。
-   对策：`[host]` 里声明「这台引擎上装什么」，生成期自动生成 **stub 宿主**
-   （`async_` 返回已 resolve 的 Promise、`slot` 返回可写空对象），让编译期执行是安全的。
-   M1 第一件事就是实测这条路径（能不能不执行就拿到 `.qbc`）。
+### 1. 编译字节码**不需要执行任何 JS**（实测，推翻原假设）
 
-2. **resolver v2/v3 下，`[build-dependencies] js2rust` 与 `[dependencies] js2rust-bridge`
-   是两个构建图**，`rquickjs` 的 feature 可能分裂（BIGNUM / SHORT_OPCODES 不同 ⇒
-   字节码不可读）。对策：
-   - 两侧都用 `[workspace.dependencies] rquickjs = { version = "0.14", features = [...] }`；
-   - 两个 crate 各导出 `engine_fingerprint()`，容器头写入生成期的值，运行期比对；
-   - `js2rust-audit` 里加相等断言。
+`Module::write` 的 impl 挂在 `impl<'js, Evaluated> Module<'js, Evaluated>` 上——这里的
+`Evaluated` 只是**泛型参数名**，遮蔽了同名 marker 类型，所以**未求值的模块也能直接
+`write()`**。`js2rust-bridge` 的 `compile::compile_sources` 就是这么做的：
 
-3. **`.qbc` 只存 `OUT_DIR`**：绝不入库、不进发布包、不跨平台共享。按
-   `(源码 sha256, engine_fp)` 做增量缓存；换平台就从源码重编。
+```text
+Runtime::new() → 装内存源码表 Loader/Resolver → 逐模块 Module::declare → Module::write(WriteOptions)
+```
+
+生成期不执行任何顶层代码，因此**不需要 stub 宿主**，原设计里「为编译期执行造假宿主」
+那一套整体不需要了。代价是必须在**同一个 Runtime 内整批编译**（见第 3 条）。
+
+### 2. 引擎指纹是**实测**的，不是声明式的
+
+`js2rust_bridge::engine_fingerprint()`：
+
+```text
+sha256( "js2rust-engine/1|" + 探针字节码(CANARY_SOURCE 编出的 .qbc) )
+```
+
+探针源码固定（`BigInt` / `Float64Array` / 模板串 / `Atomics` 类开关的用法都覆盖到），
+一次 `OnceLock` 缓存。它把「rquickjs 版本 + CONFIG_BIGNUM + SHORT_OPCODES + BC_VERSION +
+目标平台」全部折进 32 字节，换任何一项，两侧指纹立刻不等。
+
+- 生成期：写进容器头 `engine_fp`，并 `cargo:rustc-env=JS2RUST_ENGINE_FP=…`
+- 运行期：`Registry::install` 第一件事比对，不等就返回 `InstallError::Bundle`，**不是
+  等到某个脚本报 bad bytecode**
+
+### 3. 带 `import` 的模块，**单文件编译不可行**
+
+QuickJS 在**编译阶段**就解析 `import`：`Module::declare` 遇到 `import { x } from "./util.js"`
+会直接报 `could not load module 'js/util.js'`。对策：同一个 Runtime 里装一个**内存源码表
+`Resolver`/`Loader`**，把本次扫描到的所有单元一次性喂进去，整批 `declare` → 整批 `write`。
+所以「语料里被 import 的 lib」必须一起进容器——否则生成期第一步就过不去。
+
+### 4. `.qbc` 只存 `OUT_DIR`
+
+绝不入库、不进发布包、不跨平台共享。换平台就从源码重编（编一次约等于解析一次，
+比运行期每次解析便宜得多）。
 
 ## `WriteOptions` 取舍
 
@@ -50,28 +75,46 @@ flags      u16     bit0 strip_source / bit1 strip_debug
 engine_fp  [u8;32] 编译这批字节码的引擎指纹
 count      u32
 条目 × count {
-  name_len u32, name          # 相对语料根、无 .js 后缀，call() 用它
+  name_len u32, name          # 相对语料根、带 .js，call() 用它
   qbc_len  u32, qbc           # QuickJS 字节码
   sha256   [u8;32]            # 该条 qbc 的摘要
-  export_n u32, export × { len u32, bytes }
+  export_n u32, export × { len u32, bytes }   # 生成期留空，运行期取命名空间真实键
 }
 ```
 
-实现：`js2rust_bridge::bundle::{write, Bundle::parse, Bundle::verify_engine}`（纯 Rust，
-无引擎依赖，可单测）。生成期写、运行期读，两侧同一条 `sha256` 实现。
+实现：`js2rust::bundle`（生成期写）、`js2rust_bridge::bundle`（运行期解析，纯 Rust，
+无引擎依赖，可单测）。两侧同一条 `sha256` 实现。
 
-## 引擎指纹
+导出表留空是刻意的：模块命名空间在 `Module::load` 之后才可枚举，运行期拿真实键填，
+生成期不猜。猜错的导出表只会在 `call()` 时变成假阴性。
 
-当前是**声明式**：`js2rust_bridge::engine::ENGINE_SPEC` 是「rquickjs 版本 + 编译开关」的
-一行文本，指纹是它的 SHA-256。M1 接进真实引擎后，同一函数改为创建一次
-`rquickjs::Runtime` 实测（`typeof BigInt` 探 BIGNUM），函数签名与写入位置不变。
+## 运行期怎么读
 
-## M1 要落的两件事
+```rust
+// 一行 inject：把容器与摘要带进编译单元
+js2rust_bridge_macro::bridge!();     // JS2RUST_BUNDLE / _SHA256 / _ENGINE_FP / _MANIFEST…
 
-1. **`install!(ctx, Host)`**：把宿主函数注册进 `Ctx`，并把 `HostContract` 与容器条目对齐
-   （`js2rust_bridge::contract::{check_host, check_bundle, require_entries}` 已就绪）。
-2. **`call(name, args) -> Result<Value>`**：按名字取 qbc → `Module::load` → 取 `main` 结果。
-   错误要区分「容器里没有这个脚本」（装配错误，启动期就该发现）与「脚本执行失败」
-   （业务错误，带 JS 行号）。
+// 装：校验 magic/fmt/指纹 → 逐条 Module::load(unsafe) → 建 name → Module 表
+let registry = js2rust_bridge::install(&runtime, JS2RUST_BUNDLE)?;
 
-在 M1 落地前，报告里 G2 明确打 `[PEND]`；运行期 `install!/call` 不在 0.20.0 的承诺面内。
+// 调：按名字取模块 → eval → 取导出 → Function::call → 若是 Promise 就驱动 job 队列到完成
+let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
+```
+
+错误分两类，别混：
+
+| 变体 | 含义 | 该在哪发现 |
+|------|------|-----------|
+| `InstallError::Bundle` / `CallError::Bundle` | 容器坏了、指纹不符 | 启动期，装配错误 |
+| `CallError::MissingScript` / `MissingExport` | 名字写错 | 启动期/开发期，装配错误（`MissingExport` 会带上该模块真实导出列表） |
+| `CallError::Js` | 脚本执行失败 | 业务期，带 JS 侧错误文本 |
+| `CallError::Pending` | Promise 没跑完（job 队列耗尽仍是 `WouldBlock`） | 业务期，通常是宿主函数返回了不会落地的 Promise |
+
+## 别指望什么
+
+- 别指望「字节码 = 不可读」：`strip_source` 只挡 `toString()`。
+- 别指望跨平台共享 `.jshb`：端序、指针宽度、引擎开关都会变。
+- 别指望「装了容器就等于装了宿主函数」：宿主函数是消费方自己的责任，`install()` 不注册
+  任何业务全局；漏注册的后果是运行期 `ReferenceError`（一次就能看出来），不是静默 `null`。
+- 别指望 `call()` 帮你做类型投影：参数走 `IntoArgs`、返回走 `FromJs`，类型错了就是
+  运行期错误，不在编译期。要编译期类型请等 G2 的 `d.ts`（M2）。

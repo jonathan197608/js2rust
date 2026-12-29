@@ -1,0 +1,14 @@
+# 消费方样例配置（脱敏）：语料在 tests/fixtures/，只声明一个宿主函数。
+schema = "v4"
+
+[corpus]
+root = "tests/fixtures"
+
+[host.funcs.add]
+params = 2
+# add 是同步函数（返回 number，不是 Promise），所以调用点 await 与否都不报错
+async = false
+
+[gates]
+graphql = "off"
+typing = "off"

@@ -1,0 +1,19 @@
+[package]
+name = "js2rust-consumer-smoke"
+description = "真实消费方样例（不发布）：build.rs 一句话跑门禁与容器，lib.rs 一句话装容器，测试一句话调导出。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+js2rust-bridge.workspace = true
+js2rust-bridge-macro.workspace = true
+rquickjs.workspace = true
+
+[build-dependencies]
+js2rust.workspace = true
