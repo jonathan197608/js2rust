@@ -1,0 +1,19 @@
+[package]
+name = "js2rust-audit"
+description = "内部审计（不发布）：引擎指纹一致性、清单确定性、以及「仓库里不许出现业务语料」这条红线。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "js2rust-audit"
+path = "src/main.rs"
+
+[dependencies]
+js2rust.workspace = true
+js2rust-bridge.workspace = true

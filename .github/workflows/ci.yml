@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+    tags-ignore: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# 三件事，缺一件质量就在退：
+#   1. 编译干净（fmt + clippy -D warnings）
+#   2. 单测过（四道门的判据都在单测里锁着）
+#   3. 红线复查（js2rust-audit：仓库里不许有业务语料 / 引擎指纹必须一致）
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    name: 编译/单测（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 Rust 1.97
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单测
+        run: cargo test --workspace
+
+      - name: 脱敏样例体检（examples 语料）
+        run: cargo run -p cargo-js2rust -- check --config examples/js2rust.toml
+
+  audit:
+    name: 红线复查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 Rust 1.97
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97"
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 业务语料 / data.zip / znpt_graphql 一旦出现在仓库根，这条就红。
+      - name: js2rust-audit
+        run: cargo run -p js2rust-audit
+
+      # 双保险：直接查 git 索引里有没有 .js 越界（audit 只看工作区）。
+      - name: 索引里没有业务语料
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files '*.js' | grep -v -E '^(examples/|crates/[^/]+/tests/)' || true)
+          if [ -n "$bad" ]; then
+            echo "以下 .js 不许入库："
+            echo "$bad"
+            exit 1
+          fi
+          if git ls-files | grep -q -E '(^|/)(data\.zip|znpt_graphql/)'; then
+            echo "索引里出现业务语料文件（data.zip / znpt_graphql/）"
+            exit 1
+          fi
+          echo "语料红线：通过"

@@ -1,0 +1,86 @@
+name: release
+
+# 只由 tag 驱动：推一个 `vX.Y.Z`，四个包按依赖顺序发布到 crates.io。
+# 版本号是唯一真源 —— 在 Cargo.toml 的 [workspace.package].version，
+# tag 只是「我现在要发它」，两者不一致直接失败，绝不自动改版本。
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+jobs:
+  publish:
+    name: 发布到 crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 装 Rust 1.97
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: tag 与 Cargo.toml 版本必须一致
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name=="js2rust") | .version')
+          echo "tag=$tag version=$ver"
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME 与 Cargo.toml 版本 $ver 不一致（版本号是唯一真源）"
+            exit 1
+          fi
+
+      - name: 发布前把质量门再跑一遍
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo run -p js2rust-audit
+
+      - name: 发布（依赖顺序，等索引就绪）
+        run: |
+          set -euo pipefail
+          # 顺序不能改：后一个的依赖必须已经能在 crates.io 上解析到。
+          # js2rust-bridge -> js2rust -> js2rust-bridge-macro -> cargo-js2rust
+          for crate in js2rust-bridge js2rust js2rust-bridge-macro cargo-js2rust; do
+            echo "== 发布 $crate =="
+            cargo publish -p "$crate" --token "$CARGO_REGISTRY_TOKEN"
+            if [ "$crate" != "cargo-js2rust" ]; then
+              echo "等 45s 让索引就绪（否则下一个包的依赖解析会 404）"
+              sleep 45
+            fi
+          done
+
+      - name: 打 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            js2rust ${{ github.ref_name }}
+
+            已发布到 crates.io：`js2rust` / `js2rust-bridge` / `js2rust-bridge-macro` / `cargo-js2rust`（同一条版本线）。
+
+            ```toml
+            [build-dependencies]
+            js2rust = "<本次 tag 去掉 v 的版本>"
+
+            [dependencies]
+            js2rust-bridge = "<同上>"
+            js2rust-bridge-macro = "<同上>"
+            ```

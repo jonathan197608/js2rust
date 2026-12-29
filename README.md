@@ -1,0 +1,113 @@
+---
+AIGC:
+  ContentProducer: '001191110102MAD55U9H0F10002'
+  ContentPropagator: '001191110102MAD55U9H0F10002'
+  Label: '1'
+  ProduceID: '268dcbef-ab3f-4dff-8dd7-a674d86b33af'
+  PropagateID: '268dcbef-ab3f-4dff-8dd7-a674d86b33af'
+  ReservedCode1: '82577e1d-5b5f-49e3-8d10-1b6957f8ed3d'
+  ReservedCode2: '82577e1d-5b5f-49e3-8d10-1b6957f8ed3d'
+---
+
+# js2rust — 0.20.0
+
+> **与 0.5.x 语义断裂。** 0.5.x 是「把 JS 全量翻译成 Rust」的翻译器，全部版本已 yank；
+> 0.20.0 起只做两件事：**编译期静态检查** + **运行期内嵌 QuickJS 字节码**。
+> 旧配置（`schema = "v3"`）直接报错并指向 [`docs/legacy/`](docs/legacy/README.md)。
+
+## 它解决什么问题
+
+宿主项目里，JS 是「调用 Rust 宿主函数的编排层」：`gql()` 组查询、`redis()` 取缓存、
+`load() / save()` 读写、`debug()` 打日志。这类代码翻译成 Rust 收益低（业务逻辑本来就写在
+Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑了两年的稳定性清零）。
+
+真正值钱的三件事全在**编译期**，不需要换引擎：
+
+| 门 | 查什么 | 不查的代价 |
+|----|--------|-----------|
+| **G1 宿主契约** | 名字存在 / 参数个数 / `async` 是否 `await` | 运行期静默返回 `null`，最难查的一类 bug |
+| **G2 GraphQL** | 内联串对 `schema.graphql` | 字段写错只表现为「返回空」 |
+| **G3 SQL** | 拼串 / 改删无 `where` / 表名对 DDL | SQL 是 JS 拼出来的：表名写错只表现为「查不到」，拼串则是注入面 |
+| **G4 类型债务** | JSDoc 里 `any` 槽只许降不许升 | 清零不现实，但「基线 + 只许降」能长期执行 |
+
+## 四个包
+
+| crate | 角色 | 一句话 |
+|-------|------|--------|
+| `js2rust` | 生成期 | 扫语料、跑四道门、出清单；`build.rs` 里写 `js2rust::build::emit();` |
+| `js2rust-bridge` | 运行期 | `.jshb` 容器读写、引擎指纹、宿主契约；不换引擎、不分叉语义 |
+| `js2rust-bridge-macro` | proc-macro | `bridge!()` 把清单与容器 `include_bytes!` 进消费方编译单元 |
+| `cargo-js2rust` | 命令行 | `cargo js2rust check\|manifest\|sites\|report\|baseline\|version` |
+
+外加不发布的 `js2rust-audit`：引擎指纹一致性、版本同步、**语料红线**。
+
+## 消费方接入（两句话）
+
+```toml
+# Cargo.toml
+[build-dependencies]
+js2rust = "0.20.0"
+
+[dependencies]
+js2rust-bridge = "0.20.0"
+js2rust-bridge-macro = "0.20.0"
+```
+
+```rust
+// build.rs
+fn main() {
+    js2rust::build::emit();
+}
+```
+
+```rust
+// lib.rs
+js2rust_bridge_macro::bridge!();   // JS2RUST_MANIFEST / JS2RUST_BUNDLE / JS2RUST_MANIFEST_SHA256
+```
+
+`emit()` 一次办六件事：根目录推导（向上找 `[workspace]`）、`rerun-if-changed`、
+构建期跑四道门（error 档不合即 `panic`）、写前比对（内容不变不落盘）、
+指纹外带（`cargo:rustc-env`）、成功安静（只在语料为空时 `cargo:warning`）。
+
+## 配置（`js2rust.toml` v4）
+
+见 [`examples/js2rust.toml`](examples/js2rust.toml)（全占位名，无任何业务标识）。
+五段：`[corpus]` 语料 glob、`[host]` 宿主契约、`[gates]` 四道门档位、`[sql]` G3 的
+DDL 与放行名单、`[bundle]` 容器输出。
+未知键一律报错（`deny_unknown_fields`）：写错的键静默失效比构建失败贵得多。
+
+G3 定档 `error`，三条判据：`+`/`${…}` 拼出来的 SQL（注入面）、`update`/`delete`
+不带 `where`、`from`/`join`/`into`/`update` 后的表不在 DDL 里（`[sql].extra_tables`
+给数仓外表开口子，`[sql].allow` 精确到 `路径:行号` 放行已知站点）。
+
+## 清单与容器
+
+- **清单**：每个文件一行，`<路径>␞<route|func|lib>␞<契约面 payload>␞<sha>␞`，
+  头行带配置指纹与引擎指纹。diff 出来的是「谁多了个宿主调用 / 少了个 `await`」。
+- **容器 `.jshb`**：`magic "JSRB" | fmt | flags | engine_fp[32] | count` + 每条
+  `name / qbc / sha256 / exports`。只放 `OUT_DIR`，不入库、不跨平台共享——
+  字节码与引擎、平台都绑定，见 [`docs/BYTECODE.md`](docs/BYTECODE.md)。
+
+## 语料红线
+
+**业务语料绝不入库。** 判据是 git 索引（不是工作区）：`js2rust-audit` 与 CI 都查
+索引里的 `.js` 是否只出现在 `examples/`、`crates/*/tests/`，以及有没有 `data.zip`、
+`znpt_graphql/` 这类路径。已经进过历史提交的语料要单独清，见 [`docs/CORPUS.md`](docs/CORPUS.md)。
+
+## 发布
+
+只由 tag 驱动：`v0.20.0` 与 `Cargo.toml` 版本一致 → 按依赖顺序
+`js2rust-bridge → js2rust → js2rust-bridge-macro → cargo-js2rust` 发到 crates.io
+（`.github/workflows/release.yml`）。CI 在 push/PR 上跑 fmt、clippy `-D warnings`、
+单测、脱敏样例体检与 `js2rust-audit`（`.github/workflows/ci.yml`）。
+
+## 状态（诚实标注）
+
+- **已落地**：G1 宿主契约、G3 SQL（拼串 / 改删无 `where` / 表名对 DDL）、G4 类型债务基线、
+  清单与 `.jshb` 容器格式、`build::emit`、`cargo js2rust` 全部子命令、引擎指纹、语料红线。
+- **未落地（M1）**：G2 的判据（接 `schema.graphql`），以及运行期 `install!` / `call()`
+  接进 `rquickjs`。G2 在报告里明确打 `[PEND]`，不会静默放过。
+
+## License
+
+MIT

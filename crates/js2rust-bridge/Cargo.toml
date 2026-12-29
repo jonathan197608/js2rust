@@ -1,0 +1,19 @@
+[package]
+name = "js2rust-bridge"
+description = "运行期：内嵌 QuickJS 字节码容器（.jshb），一句话 install! 把宿主注册给 rquickjs，call() 按脚本名取结果。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["quickjs", "rquickjs", "bytecode", "runtime", "javascript"]
+categories = ["development-tools", "wasm"]
+
+[lib]
+name = "js2rust_bridge"
+path = "src/lib.rs"
+
+[dependencies]

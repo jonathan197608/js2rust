@@ -1,0 +1,339 @@
+//! `build.rs` 一句话：`js2rust::build::emit();`
+//!
+//! 这一层负责六件事，缺一件清单就会陈旧或不可复现（口径照搬同族
+//! `js2rust-predicate/xcheck-core` 的 `build::emit`，那套已经在生产里跑了一年）：
+//!
+//! 1. **根目录推导**：从 `CARGO_MANIFEST_DIR` 向上找最近的 `[workspace]`，不硬编码 `..`；
+//! 2. **`rerun-if-changed`**：盯住语料根目录、配置、workspace 的 `Cargo.toml`；
+//! 3. **四道门在构建期跑**：error 档不合即 `panic`，构建脚本里没有比「门禁静默失效」
+//!    更贵的处理方式；
+//! 4. **写前比对**：内容不变不落盘，避免 mtime 抖动引发下游无谓重编；
+//! 5. **指纹外带**：`cargo:rustc-env=JS2RUST_MANIFEST_SHA256=…` 与
+//!    `JS2RUST_ENGINE_FP=…`，二进制里能自证；
+//! 6. **成功安静**：build script 的 stdout 会被 cargo 缓存重放，每次打一行「已更新」
+//!    只会误导；只有零语料才发 `cargo:warning`。
+
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::gate;
+use crate::manifest;
+use crate::scan;
+
+/// 生成的文件名（相对 `OUT_DIR`）。
+pub const FILE_NAME: &str = "js2rust_manifest.txt";
+
+/// 清单摘要写进的编译期变量。
+pub const SHA_ENV: &str = "JS2RUST_MANIFEST_SHA256";
+
+/// 引擎指纹写进的编译期变量。
+pub const ENGINE_ENV: &str = "JS2RUST_ENGINE_FP";
+
+/// 配置文件路径覆盖（不给就用 workspace 根下的 `js2rust.toml`）。
+pub const CONFIG_ENV: &str = "JS2RUST_CONFIG";
+
+/// 一句话。
+pub fn emit() {
+    finish(Options::new().and_then(|options| options.run()));
+}
+
+/// 一句话 + 定制。
+///
+/// ```rust,ignore
+/// // 语料在子目录、配置另放一处
+/// js2rust::build::emit_with(|options| options.root("..").config("../conf/js2rust.toml"));
+/// ```
+pub fn emit_with(configure: impl FnOnce(Options) -> Options) {
+    finish(Options::new().and_then(|options| configure(options).run()));
+}
+
+fn finish(result: Result<Summary, String>) {
+    if let Err(err) = result {
+        panic!("js2rust 门禁失败：\n{err}");
+    }
+}
+
+/// 生成结果（测试与 `report` 子命令想拿计数时用）。
+#[derive(Debug, Clone)]
+pub struct Summary {
+    pub path: PathBuf,
+    pub files: usize,
+    pub sha256: String,
+    pub changed: bool,
+}
+
+/// 生成参数，缺省全部从 cargo 环境变量推导。
+#[derive(Debug, Clone)]
+pub struct Options {
+    root: PathBuf,
+    config: PathBuf,
+    out: PathBuf,
+}
+
+impl Options {
+    /// 从 `CARGO_MANIFEST_DIR` / `OUT_DIR` 推导。
+    pub fn new() -> Result<Self, String> {
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .ok_or("缺少 CARGO_MANIFEST_DIR，本函数只能在 build.rs 里调用")?;
+        let out_dir =
+            std::env::var_os("OUT_DIR").ok_or("缺少 OUT_DIR，本函数只能在 build.rs 里调用")?;
+        let manifest_dir = PathBuf::from(manifest_dir);
+        let root = workspace_root(&manifest_dir);
+        let config = match std::env::var_os(CONFIG_ENV) {
+            Some(path) => PathBuf::from(path),
+            None => root.join("js2rust.toml"),
+        };
+        Ok(Self {
+            root,
+            config,
+            out: PathBuf::from(out_dir).join(FILE_NAME),
+        })
+    }
+
+    /// 直接给根目录与输出路径（测试、自定义入口用）。
+    pub fn at(root: impl Into<PathBuf>, out: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        Self {
+            config: root.join("js2rust.toml"),
+            root,
+            out: out.into(),
+        }
+    }
+
+    pub fn root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = root.into();
+        self
+    }
+
+    pub fn config(mut self, config: impl Into<PathBuf>) -> Self {
+        self.config = config.into();
+        self
+    }
+
+    pub fn out(mut self, out: impl Into<PathBuf>) -> Self {
+        self.out = out.into();
+        self
+    }
+
+    /// 执行：声明监视 → 扫描 → 四道门 → 渲染 → 写盘 → 注入指纹。
+    pub fn run(&self) -> Result<Summary, String> {
+        // 监视先声明：哪怕后面失败，改了源码也能触发重跑。
+        println!("cargo:rerun-if-changed={}", self.config.display());
+        let config = Config::load(&self.config)?;
+        let corpus = config.corpus_root();
+        if corpus.is_dir() {
+            println!("cargo:rerun-if-changed={}", corpus.display());
+        } else {
+            return Err(format!(
+                "语料根目录不存在：{}（配置 {} 的 [corpus].root）",
+                corpus.display(),
+                self.config.display()
+            ));
+        }
+        for name in ["Cargo.toml", "Cargo.lock"] {
+            let path = self.root.join(name);
+            if path.is_file() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+
+        let scanned = scan::scan(&config);
+        if !scanned.failures.is_empty() {
+            let mut detail = String::new();
+            for failure in scanned.failures.iter().take(40) {
+                detail.push_str(&format!("  {failure}\n"));
+            }
+            return Err(format!(
+                "{} 个文件解析失败（先修源码，禁止绕过）：\n{detail}",
+                scanned.failures.len()
+            ));
+        }
+
+        let gates = gate::run(&config, &scanned);
+        let mut blocked = String::new();
+        for report in &gates {
+            if !report.level.fails() {
+                continue;
+            }
+            for finding in report.findings.iter().take(40) {
+                blocked.push_str(&format!("  [{}] {finding}\n", report.gate.label()));
+            }
+        }
+        if !blocked.is_empty() {
+            return Err(format!(
+                "{} 条不合（error 档；改源码或下调 [gates] 档位）：\n{blocked}",
+                gates
+                    .iter()
+                    .filter(|report| report.level.fails())
+                    .map(|report| report.findings.len())
+                    .sum::<usize>()
+            ));
+        }
+        for report in &gates {
+            if let Some(note) = report.notes.first() {
+                println!("cargo:warning={} {}", report.gate.label(), note);
+            }
+        }
+
+        let text = manifest::text(&config, &scanned);
+        let digest = crate::sha256::hex(manifest::body(&config, &scanned).as_bytes());
+        let changed = std::fs::read(&self.out).ok().as_deref() != Some(text.as_bytes());
+        if changed {
+            if let Some(parent) = self.out.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("创建 {} 失败：{err}", parent.display()))?;
+            }
+            std::fs::write(&self.out, text.as_bytes())
+                .map_err(|err| format!("写入 {} 失败：{err}", self.out.display()))?;
+        }
+
+        if scanned.units.is_empty() {
+            println!(
+                "cargo:warning=js2rust 语料为空：{} 下没有匹配 [corpus] glob 的 .js（路径推错？）",
+                corpus.display()
+            );
+        }
+        println!("cargo:rustc-env={SHA_ENV}={digest}");
+        println!(
+            "cargo:rustc-env={ENGINE_ENV}={}",
+            js2rust_bridge::engine_fingerprint_hex()
+        );
+
+        Ok(Summary {
+            path: self.out.clone(),
+            files: scanned.units.len(),
+            sha256: digest,
+            changed,
+        })
+    }
+}
+
+/// 向上找最近的带 `[workspace]` 的 `Cargo.toml`；找不到就用起点。
+fn workspace_root(start: &Path) -> PathBuf {
+    let mut dir = start.to_path_buf();
+    loop {
+        let manifest = dir.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest)
+            && text.contains("[workspace]")
+        {
+            return dir;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => return start.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Level;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("js2rust-build-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("routes")).expect("建目录");
+        std::fs::write(
+            dir.join("js2rust.toml"),
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\n\n[host.funcs.gql]\nparams = 1\nasync = true\n\n[gates]\ngraphql = \"off\"\nsql = \"off\"\ntyping = \"off\"\n",
+        )
+        .expect("写配置");
+        dir
+    }
+
+    #[test]
+    fn writes_once_and_is_deterministic() {
+        let dir = scratch("ok");
+        std::fs::write(
+            dir.join("routes/a.js"),
+            "export async function main(r){ return await gql(r); }\n",
+        )
+        .expect("写脚本");
+        let out = dir.join("out/js2rust_manifest.txt");
+
+        let first = Options::at(&dir, &out).run().expect("首次");
+        assert!(first.changed, "首次必须落盘");
+        assert_eq!(first.files, 1);
+
+        let second = Options::at(&dir, &out).run().expect("二次");
+        assert!(!second.changed, "内容相同不应重写");
+        assert_eq!(first.sha256, second.sha256);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_violation_fails_loudly() {
+        let dir = scratch("bad");
+        std::fs::write(
+            dir.join("routes/a.js"),
+            "export function main(r){ return gql(r); }\n", // 少 await
+        )
+        .expect("写脚本");
+        let err = Options::at(&dir, dir.join("out/js2rust_manifest.txt"))
+            .run()
+            .expect_err("少 await 必须失败");
+        assert!(err.contains("没有 await"), "{err}");
+        assert!(err.contains("routes/a.js:1"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_corpus_is_fatal() {
+        let dir = scratch("nocorpus");
+        std::fs::write(
+            dir.join("js2rust.toml"),
+            "schema = \"v4\"\n\n[corpus]\nroot = \"nope\"\n",
+        )
+        .expect("写配置");
+        let err = Options::at(&dir, dir.join("out.txt"))
+            .run()
+            .expect_err("语料目录不存在必须失败");
+        assert!(err.contains("语料根目录不存在"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_root_walks_up() {
+        let dir = scratch("ws");
+        let inner = dir.join("pkg/src");
+        std::fs::create_dir_all(&inner).expect("建目录");
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = []\n")
+            .expect("写 workspace");
+        std::fs::write(dir.join("pkg/Cargo.toml"), "[package]\nname = \"pkg\"\n").expect("写包");
+        assert_eq!(workspace_root(&inner), dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_gates_do_not_block_build() {
+        let dir = scratch("pending");
+        std::fs::write(dir.join("routes/a.js"), "export const a = 1;\n").expect("写脚本");
+        std::fs::write(
+            dir.join("js2rust.toml"),
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\n\n[gates]\ngraphql = \"error\"\ntyping = \"off\"\n",
+        )
+        .expect("写配置");
+        // G2 还没实现：档位是 error 也不能把构建卡死（报告里会打 warning 说明占位）。
+        let summary = Options::at(&dir, dir.join("out.txt"))
+            .run()
+            .expect("pending 不阻塞");
+        assert_eq!(summary.files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_labels_and_off_skip() {
+        assert_eq!(Level::Off.label(), "off");
+        let dir = scratch("off");
+        std::fs::write(dir.join("routes/a.js"), "export const a = 1;\n").expect("写脚本");
+        std::fs::write(
+            dir.join("js2rust.toml"),
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\n\n[gates]\nhost = \"off\"\ngraphql = \"off\"\nsql = \"off\"\ntyping = \"off\"\n",
+        )
+        .expect("写配置");
+        Options::at(&dir, dir.join("out.txt"))
+            .run()
+            .expect("全关也能跑");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

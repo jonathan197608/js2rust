@@ -1,0 +1,35 @@
+target/
+/.temp/
+/.idea/
+*.exe
+*.pdb
+
+# Local agent workspace (memory/logs) — local only, not for the repo
+/.workbuddy/
+
+# temp logs
+*_n8.log
+build_fix.log
+commit.log
+
+# ---------------------------------------------------------------------------
+# 业务语料：**绝不入库、绝不进公库**（2026-12-29 起）
+#
+# 语料只放仓库外的本地目录，或仓库根下这几个被忽略的位置。`js2rust-audit`
+# 在 CI 里复查「仓库里有没有 .js / data.zip / znpt_graphql」，越线即失败。
+# 已经进过历史提交的语料需单独清（见 docs/CORPUS.md）。
+# ---------------------------------------------------------------------------
+/znpt_graphql/
+/corpus/
+/corpus-private/
+/data/
+/data.zip
+*.corpus.zip
+
+# 临时草稿（各 crate 下的 .temp）
+/crates/.temp/
+
+# 生成物（正常只在 OUT_DIR / target 里）
+/js2rust.jshb
+/js2rust_manifest.txt
+/js2rust-baseline.json

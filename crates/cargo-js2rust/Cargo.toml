@@ -1,0 +1,21 @@
+[package]
+name = "cargo-js2rust"
+description = "js2rust 的唯一命令行入口：`cargo js2rust check|manifest|sites|report|baseline|version`。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["cargo-subcommand", "javascript", "static-analysis", "lint"]
+categories = ["development-tools", "command-line-utilities"]
+
+[[bin]]
+name = "cargo-js2rust"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+js2rust.workspace = true

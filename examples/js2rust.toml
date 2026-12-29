@@ -1,0 +1,46 @@
+# 脱敏样例配置：只出现占位名（demo / item / gql / load / debug），
+# 不含任何业务语料、真实 schema、内网路径。
+#
+# 用法：
+#   cargo run -p cargo-js2rust -- check --config examples/js2rust.toml
+schema = "v4"
+
+[corpus]
+root = "."
+routes = ["routes/**/*.js"]
+func = ["func/*.js"]
+libs = ["js/*.js"]
+
+[host.funcs.gql]
+params = 2
+async = true
+returns = "object"
+
+[host.funcs.load]
+params = 1
+async = true
+returns = "object"
+
+[host.funcs.debug]
+params = 1
+returns = "void"
+
+[gates]
+host = "error"
+graphql = "warn"
+# G3 定档 error：拼串、改删无 where、表名对不上 DDL，都算不合。
+sql = "error"
+typing = "off"
+
+[sql]
+# 指到项目自己的建表脚本（多个文件取并集）。留空 = 只判拼串与「改删无 where」。
+# schema = ["examples/schema.sql"]
+#
+# 已知且认可的动态 SQL 站点，键精确到 `路径:行号`：行一动就得重新审。
+# allow = ["routes/demo.js:12"]
+#
+# schema 之外的表（数仓外表等），表名校验时视为存在。
+# extra_tables = ["demo_ext_table"]
+
+[typing]
+baseline = "js2rust-baseline.json"

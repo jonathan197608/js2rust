@@ -1,0 +1,50 @@
+# js2rust 0.20.0 — workspace root
+#
+# 语义与 0.5.x 断裂：0.5.x 是「JS 全量转译成 Rust」的翻译器（已 yank）。
+# 0.20.0 起改为两条腿：
+#   * crates/js2rust            生成期：语料扫描 + 四道门 + 清单 + .jshb 容器
+#   * crates/js2rust-bridge     运行期：内嵌 QuickJS 字节码，一句话 install!/call
+#   * crates/js2rust-bridge-macro  proc-macro：把生成物接进消费方编译单元
+#   * crates/cargo-js2rust      唯一的命令行入口（cargo 子命令）
+#   * crates/audit              publish=false：内部审计（引擎指纹一致性等）
+#
+# znpt_graphql 是业务语料 crate（含真实语料，publish=false），独立 workspace，
+# 不进本 workspace，避免 CI 拉业务数据。
+[workspace]
+resolver = "3"
+members = [
+    "crates/js2rust",
+    "crates/js2rust-bridge",
+    "crates/js2rust-bridge-macro",
+    "crates/cargo-js2rust",
+    "crates/audit",
+]
+exclude = ["znpt_graphql"]
+
+[workspace.package]
+version = "0.20.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/jonathan197608/js2rust"
+homepage = "https://github.com/jonathan197608/js2rust"
+authors = ["Jonathan Huang <18988991633@189.cn>"]
+
+[workspace.dependencies]
+# 语法前端：与 jsdoc2ts 同一套 pin，复用其 slots/jsdoc 分析内核时不必改写法。
+oxc_allocator = "=0.158.0"
+oxc_ast = "=0.158.0"
+oxc_ast_visit = "=0.158.0"
+oxc_parser = "=0.158.0"
+oxc_span = "=0.158.0"
+oxc_syntax = "=0.158.0"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+walkdir = "2"
+clap = { version = "4", features = ["derive"] }
+
+# 内部互引：版本 + 路径双写，本地用路径、发布解析版本。
+js2rust = { version = "0.20.0", path = "crates/js2rust" }
+js2rust-bridge = { version = "0.20.0", path = "crates/js2rust-bridge" }
