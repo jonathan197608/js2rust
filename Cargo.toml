@@ -1,4 +1,4 @@
-# js2rust 0.20.3 — workspace root
+# js2rust 0.20.4 — workspace root
 #
 # 语义与 0.5.x 断裂：0.5.x 是「JS 全量转译成 Rust」的翻译器（已 yank）。
 # 0.20 起改为两条腿：
@@ -24,7 +24,7 @@ members = [
 exclude = ["znpt_graphql"]
 
 [workspace.package]
-version = "0.20.3"
+version = "0.20.4"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -48,15 +48,19 @@ walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 
 # 引擎：只认 rquickjs，且只用「读字节码」这条路。`loader` 是模块解析/加载 trait，
-# 运行期靠它把 `import "../js/util.js"` 解析到容器里的同名条目。
-rquickjs = { version = "0.14", default-features = false, features = ["std", "loader"] }
+# 运行期靠它把 `import "../js/util.js"` 解析到容器里的同名条目；`futures` 给
+# AsyncRuntime/AsyncContext 那条路（宿主的宿主函数本身是 async 时只能走它）。
+rquickjs = { version = "0.14", default-features = false, features = ["std", "loader", "futures"] }
 # 与 rquickjs 自己的 `loader::bundle` 同一套相对路径归一化，避免两套解析规则打架。
 relative-path = "1"
+# 只给测试用：`AsyncRuntime` 那几条 e2e 需要一个小 executor 跑 `block_on`。
+futures = "0.3"
 
 # 内部互引：版本 + 路径双写，本地用路径、发布解析版本。
-js2rust = { version = "0.20.3", path = "crates/js2rust" }
-js2rust-bridge = { version = "0.20.3", path = "crates/js2rust-bridge" }
-js2rust-bridge-macro = { version = "0.20.3", path = "crates/js2rust-bridge-macro" }
+js2rust = { version = "0.20.4", path = "crates/js2rust" }
+js2rust-bridge = { version = "0.20.4", path = "crates/js2rust-bridge" }
+js2rust-bridge-macro = { version = "0.20.4", path = "crates/js2rust-bridge-macro" }
+
 
 
 

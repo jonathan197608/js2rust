@@ -15,8 +15,13 @@
 //! - [`bundle`]：`.jshb` 容器的读写与自校验（纯 Rust，无引擎依赖，可单测）；
 //! - [`engine`]：引擎指纹（探针字节码的 sha256，实测而非声明）；
 //! - [`contract`]：宿主契约的类型与「容器里每个脚本都在」的装配期检查；
-//! - [`registry`]：`install()` / `call()` —— 把容器挂到 `rquickjs` 的模块解析/加载上；
+//! - [`registry`]：`install()` / `call()`（同步运行期）、`install_async()` / `call_async()`
+//!   （`AsyncRuntime` + 异步宿主函数）——把容器挂到 `rquickjs` 的模块解析/加载上；
 //! - [`sha256`]：全家唯一的摘要实现（生成期直接复用）。
+//!
+//! 两条路**不能混搭**：只要有一个宿主函数是 `Function::new(ctx, Async(f))`，运行期就
+//! 必须是 `AsyncRuntime`，调用就必须走 `call_async`；同步 `Runtime` 上 JS 真调到这种
+//! 函数会把 rquickjs 的内部 panic 变成 JS 异常，只在 JS 侧可见。
 
 pub mod bundle;
 pub mod compile;
@@ -30,7 +35,7 @@ pub use contract::{ContractError, HostContract, HostFn};
 pub use engine::{
     ENGINE_SPEC, FINGERPRINT_FMT, canary_len, engine_fingerprint, engine_fingerprint_hex,
 };
-pub use registry::{CallError, InstallError, Registry, install};
+pub use registry::{CallError, InstallError, Registry, install, install_async};
 
 /// 本 crate 的版本（与 `js2rust` 同一条版本线，`audit` 里有相等断言）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

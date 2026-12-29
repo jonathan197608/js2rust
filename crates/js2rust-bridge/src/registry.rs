@@ -163,15 +163,42 @@ impl Registry {
         );
     }
 
-    /// 只求值一个脚本（模块体跑一遍），不调导出。
-    pub fn eval(&self, ctx: &Ctx<'_>, script: &str) -> Result<(), CallError> {
-        self.evaluate(ctx, script).map(|_| ())
+    /// 挂到 [`rquickjs::AsyncRuntime`]：异步运行期的 `set_loader` 是 `async` 的，
+    /// 同步版 `install` 拿不到锁，只能另开这一条。
+    pub async fn install_async(&self, runtime: &rquickjs::AsyncRuntime) {
+        runtime
+            .set_loader(
+                BundleResolver {
+                    entries: self.entries.clone(),
+                },
+                BundleLoader {
+                    entries: self.entries.clone(),
+                },
+            )
+            .await;
     }
 
-    /// 求值脚本并调它的一个导出。`args` 是 rquickjs 的实参元组（`()` / `(1, 2)` / `(s,)`）。
+    /// 只求值一个脚本（模块体跑一遍），不调导出（同步版）。
+    pub fn eval(&self, ctx: &Ctx<'_>, script: &str) -> Result<(), CallError> {
+        let (_namespace, promise) = self.instantiate(ctx, script)?;
+        promise.finish::<Value>().map_err(|err| match err {
+            JsError::WouldBlock => CallError::Pending("模块体"),
+            other => js_error(ctx, other),
+        })?;
+        Ok(())
+    }
+
+    /// 只求值一个脚本，不调导出（异步版）。
+    pub async fn eval_async(&self, ctx: &Ctx<'_>, script: &str) -> Result<(), CallError> {
+        self.namespace_async(ctx, script).await.map(|_| ())
+    }
+
+    /// 求值脚本并调它的一个导出（**同步版**）。`args` 是 rquickjs 的实参元组
+    /// （`()` / `(1, 2)` / `(s,)`）。
     ///
     /// 导出若是 `async`，返回的 promise 会被 [`Promise::finish`] 驱动到完成——
-    /// 前提是它 `await` 的东西都能同步出结果（宿主函数就是这种）。
+    /// 前提是它 `await` 的东西都能同步出结果（同步宿主函数就是这种）。
+    /// 宿主函数本身是 `async`（`Func::new(ctx, Async(f))`）时别用这个，用 [`Self::call_async`]。
     ///
     /// [`Promise::finish`]: rquickjs::Promise::finish
     pub fn call<'js, A, R>(
@@ -185,29 +212,76 @@ impl Registry {
         A: rquickjs::function::IntoArgs<'js>,
         R: FromJs<'js>,
     {
-        let namespace = self.evaluate(ctx, script)?;
-        let func: Function<'js> =
-            namespace
-                .get(function)
-                .map_err(|_| CallError::MissingExport {
-                    script: script.to_string(),
-                    function: function.to_string(),
-                    exports: self
-                        .exports(script)
-                        .map(|names| names.iter().map(|name| (*name).to_string()).collect())
-                        .unwrap_or_default(),
-                })?;
+        let (namespace, promise) = self.instantiate(ctx, script)?;
+        // 模块体里的 `await` 若都是同步出结果的宿主调用，这里一次就收敛。
+        promise.finish::<Value>().map_err(|err| match err {
+            JsError::WouldBlock => CallError::Pending("模块体"),
+            other => js_error(ctx, other),
+        })?;
+        let func: Function<'js> = namespace
+            .get(function)
+            .map_err(|_| self.missing_export(script, function))?;
         let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
         let value = settle(ctx, value, "导出函数")?;
         R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
     }
 
-    /// 求值脚本，返回它的命名空间。命名空间在本函数返回后即失效（`'js` 绑在 ctx 上）。
-    fn evaluate<'js>(
+    /// 求值脚本并调它的一个导出（**异步版**）。
+    ///
+    /// 给 `AsyncRuntime` / `AsyncContext` 这条路上的宿主用：宿主函数是 `async`
+    /// （真的 IO、`graphql` 转发、定时器）时，promise 只能交给执行器 poll，
+    /// 同步的 [`Promise::finish`] 会直接回 `WouldBlock`。
+    ///
+    /// 用法（在 `AsyncContext::async_with` 里）：
+    ///
+    /// ```rust,ignore
+    /// let out: Route = ctx
+    ///     .async_with(async |ctx| registry.call_async(&ctx, "routes/a.js", "main", (arg,)).await)
+    ///     .await?;
+    /// ```
+    pub async fn call_async<'js, A, R>(
+        &self,
+        ctx: &Ctx<'js>,
+        script: &str,
+        function: &str,
+        args: A,
+    ) -> Result<R, CallError>
+    where
+        A: rquickjs::function::IntoArgs<'js>,
+        R: FromJs<'js>,
+    {
+        let namespace = self.namespace_async(ctx, script).await?;
+        let func: Function<'js> = namespace
+            .get(function)
+            .map_err(|_| self.missing_export(script, function))?;
+        let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
+        let value = settle_async(value)
+            .await
+            .map_err(|err| js_error(ctx, err))?;
+        R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
+    }
+
+    /// 异步求值脚本，返回它的命名空间（导出随取随用）。
+    pub async fn namespace_async<'js>(
         &self,
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
+        let (namespace, promise) = self.instantiate(ctx, script)?;
+        promise
+            .into_future::<Value>()
+            .await
+            .map_err(|err| js_error(ctx, err))?;
+        Ok(namespace)
+    }
+
+    /// 加载字节码 + 求值 + 取命名空间。命名空间在 `eval` 之后立刻可用（活绑定），
+    /// 模块体是否已经跑完由返回的 promise 表示——同步/异步两条路各自决定怎么等。
+    fn instantiate<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        script: &str,
+    ) -> Result<(rquickjs::Object<'js>, rquickjs::Promise<'js>), CallError> {
         let entry = self
             .bundle
             .find(script)
@@ -215,12 +289,19 @@ impl Registry {
         let module =
             unsafe { Module::load(ctx.clone(), entry.qbc) }.map_err(|err| js_error(ctx, err))?;
         let (module, promise) = module.eval().map_err(|err| js_error(ctx, err))?;
-        // 模块体里的 `await` 若都是同步出结果的宿主调用，这里一次就收敛。
-        promise.finish::<Value>().map_err(|err| match err {
-            JsError::WouldBlock => CallError::Pending("模块体"),
-            other => js_error(ctx, other),
-        })?;
-        module.namespace().map_err(|err| js_error(ctx, err))
+        let namespace = module.namespace().map_err(|err| js_error(ctx, err))?;
+        Ok((namespace, promise))
+    }
+
+    fn missing_export(&self, script: &str, function: &str) -> CallError {
+        CallError::MissingExport {
+            script: script.to_string(),
+            function: function.to_string(),
+            exports: self
+                .exports(script)
+                .map(|names| names.iter().map(|name| (*name).to_string()).collect())
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -228,6 +309,16 @@ impl Registry {
 pub fn install(runtime: &Runtime, bytes: &'static [u8]) -> Result<Registry, InstallError> {
     let registry = Registry::parse(bytes)?;
     registry.install(runtime);
+    Ok(registry)
+}
+
+/// 一句话（异步运行期版）：解析 + 验指纹 + 挂到 [`rquickjs::AsyncRuntime`]。
+pub async fn install_async(
+    runtime: &rquickjs::AsyncRuntime,
+    bytes: &'static [u8],
+) -> Result<Registry, InstallError> {
+    let registry = Registry::parse(bytes)?;
+    registry.install_async(runtime).await;
     Ok(registry)
 }
 
@@ -245,6 +336,15 @@ fn settle<'js>(
         JsError::WouldBlock => CallError::Pending(what),
         other => js_error(ctx, other),
     })
+}
+
+/// 异步版：交给执行器 poll（宿主的宿主函数是 `async` 时唯一能走的路）。
+async fn settle_async<'js>(value: Value<'js>) -> Result<Value<'js>, JsError> {
+    if !value.is_promise() {
+        return Ok(value);
+    }
+    let promise = value.into_promise().expect("is_promise 之后必有 promise");
+    promise.into_future::<Value>().await
 }
 
 /// 把 `rquickjs::Error` 展开成人能读的文本；`Exception` 要带出 JS 侧消息与堆栈。

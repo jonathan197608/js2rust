@@ -110,6 +110,38 @@ let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
 | `CallError::Js` | 脚本执行失败 | 业务期，带 JS 侧错误文本 |
 | `CallError::Pending` | Promise 没跑完（job 队列耗尽仍是 `WouldBlock`） | 业务期，通常是宿主函数返回了不会落地的 Promise |
 
+## 异步运行期（`AsyncRuntime` + 异步宿主函数）
+
+业务宿主常见形态是**每请求一个 `AsyncRuntime`**、宿主函数都是
+`Function::new(ctx, Async(|q: String| async move { gql(&cx, q).await }))`。这条路走同步
+`call()` 会立刻卡在 `WouldBlock`，所以 bridge 给了同名同构的异步版本：
+
+```rust
+let runtime = AsyncRuntime::new()?;
+let registry = js2rust_bridge::install_async(&runtime, JS2RUST_BUNDLE).await?;
+let ctx = AsyncContext::full(&runtime).await?;
+
+let out: Route = ctx
+    .async_with(async |ctx| registry.call_async(&ctx, "routes/a.js", "main", (arg,)).await)
+    .await?;
+```
+
+三条实测结论（`crates/js2rust-consumer-smoke/tests/async_runtime.rs` 就是这两条的活文档）：
+
+1. **`install_async` 只是 `set_loader` 变成 async**，容器解析、指纹校验、`Module::load`
+   全部不变——同一份 `.jshb` 同步/异步两种运行期都能装。
+2. **`call_async` = `instantiate` + `Promise::into_future`**：命名空间在 `Module::eval`
+   之后立刻可用（活绑定），所以先拿 namespace、再 await 模块体 promise，导出读到的
+   一定是最新绑定。模块体的 `await` 与导出函数的 `await` 都在同一个 future 里跑完。
+3. **两条路不能混搭**：只要有一个宿主函数是 `Async(...)`，就**必须**上 `AsyncRuntime`。
+   在同步 `Runtime` 上，这种函数建得出来、不报错，但 JS 真调到它时 rquickjs 内部 panic
+   （`tried to use async function in non async runtime`）；这个 panic 被 FFI 边界吞掉、
+   转成 JS 异常，宿主侧只看到 `CallError::Js("JS 异常（无 exception 对象）")`——
+   别指望用 `Pending` 区分这种配置错误。
+
+同步 `call()` 仍然保留（M1 的接线默认路径）：它是给「宿主函数全是同步」的项目用的，
+那种项目里 `Pending` 反而是一个有用的信号（真出现了说明有宿主 Promise 没落地）。
+
 ## 别指望什么
 
 - 别指望「字节码 = 不可读」：`strip_source` 只挡 `toString()`。
@@ -117,4 +149,4 @@ let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
 - 别指望「装了容器就等于装了宿主函数」：宿主函数是消费方自己的责任，`install()` 不注册
   任何业务全局；漏注册的后果是运行期 `ReferenceError`（一次就能看出来），不是静默 `null`。
 - 别指望 `call()` 帮你做类型投影：参数走 `IntoArgs`、返回走 `FromJs`，类型错了就是
-  运行期错误，不在编译期。要编译期类型请等 G2 的 `d.ts`（M2）。
+  运行期错误，不在编译期。宿主函数签名请照 `OUT_DIR/js2rust.d.ts` 写（0.20.3 起）。

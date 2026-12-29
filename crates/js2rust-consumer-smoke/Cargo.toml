@@ -17,3 +17,6 @@ rquickjs.workspace = true
 
 [build-dependencies]
 js2rust.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
