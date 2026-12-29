@@ -28,19 +28,14 @@ returns = "void"
 [gates]
 host = "error"
 graphql = "warn"
-# G3 定档 error：拼串、改删无 where、表名对不上 DDL，都算不合。
+# G3 定档 error：只判一条——SQL 是不是拼出来的（`+` 或 `${…}`）。
+# 表名/列名/语句结构不判：静态 SQL 改由宿主 `sqlx::query!` 封装后，编译期校验自然覆盖。
 sql = "error"
 typing = "off"
 
 [sql]
-# 指到项目自己的建表脚本（多个文件取并集）。留空 = 只判拼串与「改删无 where」。
-# schema = ["examples/schema.sql"]
-#
 # 已知且认可的动态 SQL 站点，键精确到 `路径:行号`：行一动就得重新审。
 # allow = ["routes/demo.js:12"]
-#
-# schema 之外的表（数仓外表等），表名校验时视为存在。
-# extra_tables = ["demo_ext_table"]
 
 [typing]
 baseline = "js2rust-baseline.json"

@@ -13,7 +13,6 @@ pub mod config;
 pub mod gate;
 pub mod manifest;
 pub mod scan;
-pub mod schema;
 
 pub use js2rust_bridge::sha256;
 // 运行期两个指纹在生成期也要能读到（build.rs 要注入、`cargo js2rust version` 要打印），

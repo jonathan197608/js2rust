@@ -4,7 +4,7 @@
 //! |----|--------|----------------|
 //! | G1 宿主契约 | 名字存在 / 参数个数 / `async` 是否被 `await` | 宿主是 Rust 写的，JS 里写错一个名字、少一个参数、忘了 `await`，运行期就是静默 `null` 或形状错乱——这是本项目最容易踩且最难查的一类 bug |
 //! | G2 GraphQL | 内联串对 `schema.graphql` | 内联串共 477 处，字段名写错在运行期只表现为「返回空」 |
-//! | G3 SQL | 拼串 / 改删无 where / 表名对 `schema.sql` | SQL 是 JS 拼出来的，表名写错在运行期只表现为「查不到数据」；拼串则是注入面 |
+//! | G3 SQL | 这条 SQL 是不是拼出来的 | SQL 在 JS 侧只能拼（`rows(sql:)` 没有参数位），拼串就是注入面；静态 SQL 由 Rust 宿主函数封装后，sqlx 的编译期校验自然覆盖 |
 //! | G4 类型债务 | JSDoc 里的 `any` 槽只许降不许升 | jsdoc2ts 已把告警压到「只剩必须改源码」，清零不现实，**只许降**是可持续的口径 |
 //!
 //! 本轮落地 G1 / G3 / G4；G2 的档位已在 [`crate::config::Gates`] 里留好，
@@ -15,7 +15,6 @@ use std::path::PathBuf;
 
 use crate::config::{Config, Level};
 use crate::scan::{Scan, StrKind, Unit};
-use crate::schema::{self, Schema};
 
 /// 门编号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,62 +204,30 @@ fn pending_gate(config: &Config, gate: Gate) -> GateReport {
     report
 }
 
-/// G3 内联 SQL：三条判据，都不需要「读懂业务」。
+/// G3 内联 SQL：只判一件事——**这条 SQL 是不是拼出来的**（`${…}` 插值或 `+` 拼串）。
 ///
-/// 1. **拼串**：`+` 链或 `${…}` 拼出来的 SQL —— 注入面，永远算不合；
-/// 2. **改删无 where**：`update` / `delete` 不带 `where` —— 全表改动的写法错误；
-/// 3. **表名**：`from` / `join` / `into` / `update` 后的表必须能在 DDL 里找到
-///    （`[sql].extra_tables` 可以对数仓外表开口子）。
+/// 为什么只留这一条：JS 侧执行 SQL 的唯一通道是宿主 `rows(sql)`，它只收一个字符串、
+/// 没有参数位，所以「拼」在这条路径上是唯一写法，也就成了唯一稳定可判的风险。
+/// 表名/列名/语句结构不在这里判——静态 SQL 改由 Rust 宿主函数封装后（`sqlx::query!`
+/// 那一侧），sqlx 的编译期校验会把表名、类型、列名一次管干净，比在这里维护第二份
+/// DDL 快照更可靠。
 fn sql_gate(config: &Config, scan: &Scan) -> GateReport {
     let mut report = GateReport::new(Gate::Sql, config.gates.sql);
     if config.gates.sql == Level::Off {
         return report;
     }
 
-    let paths = config.sql_schema_paths();
-    let mut schema: Option<Schema> = None;
-    if !paths.is_empty() {
-        match Schema::load(&paths) {
-            Ok(loaded) => {
-                report.notes.push(format!(
-                    "schema 字典：{} 张表（{}）",
-                    loaded.table_count(),
-                    loaded.sources().join(" + ")
-                ));
-                if loaded.is_empty() {
-                    report.notes.push(
-                        "schema 里没解析出任何 CREATE TABLE，表名校验实际上没起作用".to_string(),
-                    );
-                }
-                schema = Some(loaded);
-            }
-            Err(err) => {
-                // 配置说要用字典却读不到：这是配置错，必须拦。
-                report.findings.push(Finding {
-                    path: "js2rust.toml".to_string(),
-                    line: 0,
-                    message: err,
-                });
-            }
-        }
-    }
-
     let allow: std::collections::BTreeSet<&str> =
         config.sql.allow.iter().map(String::as_str).collect();
-    let extra: std::collections::BTreeSet<&str> =
-        config.sql.extra_tables.iter().map(String::as_str).collect();
 
     let mut sites = 0usize;
     let mut dynamic = 0usize;
     let mut allowed = 0usize;
-    let mut unknown: BTreeMap<String, usize> = BTreeMap::new();
 
     for unit in &scan.units {
         for site in unit.strings.iter().filter(|site| site.kind == StrKind::Sql) {
             sites += 1;
-            let key = format!("{}:{}", unit.rel, site.line);
-            let waived = allow.contains(key.as_str());
-            if waived {
+            if allow.contains(format!("{}:{}", unit.rel, site.line).as_str()) {
                 allowed += 1;
                 continue;
             }
@@ -269,52 +236,15 @@ fn sql_gate(config: &Config, scan: &Scan) -> GateReport {
                 report.findings.push(Finding {
                     path: unit.rel.clone(),
                     line: site.line,
-                    message: format!("动态拼接的 SQL（注入面）：{}", head(&site.text)),
+                    message: format!("SQL 是拼出来的（注入面）：{}", head(&site.text)),
                 });
-            }
-            let facts = schema::analyze(&site.text);
-            if let Some(verb) = facts.verb.as_deref()
-                && matches!(verb, "update" | "delete")
-                && !facts.has_where
-            {
-                report.findings.push(Finding {
-                    path: unit.rel.clone(),
-                    line: site.line,
-                    message: format!("`{verb}` 没有 where：会改到整张表"),
-                });
-            }
-            if let Some(schema) = &schema {
-                for table in &facts.tables {
-                    if schema.has_table(table) || extra.contains(table.as_str()) {
-                        continue;
-                    }
-                    *unknown.entry(table.clone()).or_insert(0) += 1;
-                    report.findings.push(Finding {
-                        path: unit.rel.clone(),
-                        line: site.line,
-                        message: format!("表 `{table}` 不在 schema 里（改表名/写错表名在此暴露）"),
-                    });
-                }
             }
         }
     }
 
     report.notes.push(format!(
-        "内联 SQL 站点 {sites} 处（动态拼接 {dynamic} 处，已放行 {allowed} 处）"
+        "内联 SQL 站点 {sites} 处（拼接 {dynamic} 处，已放行 {allowed} 处）"
     ));
-    if !unknown.is_empty() {
-        let mut top: Vec<(String, usize)> = unknown.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        report.notes.push(format!(
-            "schema 里没有的表 {} 张：{}",
-            top.len(),
-            top.iter()
-                .take(20)
-                .map(|(name, count)| format!("{name}({count})"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
-    }
 
     report.findings.sort_by(|a, b| {
         a.path
@@ -504,74 +434,52 @@ mod tests {
         assert!(reports[1].passed(), "pending 不算失败（档位 warn）");
     }
 
-    /// G3 三条判据各自都要能拦住，且 allow / extra_tables 要真能放行。
+    /// G3 只判拼串：模板插值与 `+` 拼接都要拦，纯静态串放过；`allow` 精确到行才生效。
     #[test]
-    fn sql_gate_blocks_concat_and_schema_drift() {
+    fn sql_gate_blocks_concat_only() {
         let dir = std::env::temp_dir().join(format!("js2rust-g3-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建目录");
-        std::fs::write(
-            dir.join("schema.sql"),
-            "CREATE TABLE orders (\n  id bigint,\n  code text\n);\n",
-        )
-        .expect("写 DDL");
         let path = dir.join("js2rust.toml");
         std::fs::write(
             &path,
-            "schema = \"v4\"\n\n[gates]\nhost = \"off\"\ngraphql = \"off\"\ntyping = \"off\"\nsql = \"error\"\n\n[sql]\nschema = [\"schema.sql\"]\n",
+            "schema = \"v4\"\n\n[gates]\nhost = \"off\"\ngraphql = \"off\"\ntyping = \"off\"\nsql = \"error\"\n",
         )
         .expect("写配置");
         let config = Config::load(&path).expect("读配置");
 
         let scan = scanned(
-            "export function main(id) {\n\
+            "export function main(id, col) {\n\
              const a = `select id from orders where id = ${id}`;\n\
              const b = \"select code from legacy_orders\";\n\
-             const c = \"delete from orders\";\n\
+             const c = \"select \" + col + \" from orders\";\n\
              return [a, b, c];\n}\n",
         );
         let report = sql_gate(&config, &scan);
         assert!(!report.passed(), "error 档有不合就必须不过");
+        assert_eq!(report.findings.len(), 2, "{:?}", report.findings);
         let text = report
             .findings
             .iter()
             .map(|f| f.message.as_str())
             .collect::<Vec<_>>()
             .join(" | ");
-        assert!(text.contains("动态拼接"), "{text}");
-        assert!(text.contains("legacy_orders"), "{text}");
-        assert!(text.contains("没有 where"), "{text}");
+        assert!(text.contains("拼出来"), "{text}");
+        assert!(!text.contains("legacy_orders"), "静态串不该报：{text}");
 
-        // 放行一个站点、补一张外表后，只剩没放行的那几条。
+        // 放行第 2、4 行后应当通过（第 3 行是静态串，本来就不报）。
         let path2 = dir.join("js2rust-allow.toml");
         std::fs::write(
             &path2,
-            "schema = \"v4\"\n\n[gates]\nhost = \"off\"\ngraphql = \"off\"\ntyping = \"off\"\nsql = \"error\"\n\n[sql]\nschema = [\"schema.sql\"]\nextra_tables = [\"legacy_orders\"]\nallow = [\"routes/a.js:2\", \"routes/a.js:4\"]\n",
+            "schema = \"v4\"\n\n[gates]\nhost = \"off\"\ngraphql = \"off\"\ntyping = \"off\"\nsql = \"error\"\n\n[sql]\nallow = [\"routes/a.js:2\", \"routes/a.js:4\"]\n",
         )
         .expect("写配置");
-        let config2 = Config::load(&path2).expect("读配置");
-        let relaxed = sql_gate(&config2, &scan);
+        let relaxed = sql_gate(&Config::load(&path2).expect("读配置"), &scan);
         assert!(relaxed.findings.is_empty(), "{:?}", relaxed.findings);
         assert!(relaxed.passed(), "全放行后应通过");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_ddl_is_a_finding() {
-        let dir = std::env::temp_dir().join(format!("js2rust-g3-miss-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("建目录");
-        let path = dir.join("js2rust.toml");
-        std::fs::write(
-            &path,
-            "schema = \"v4\"\n\n[gates]\nhost = \"off\"\ngraphql = \"off\"\ntyping = \"off\"\n\n[sql]\nschema = [\"nope.sql\"]\n",
-        )
-        .expect("写配置");
-        let config = Config::load(&path).expect("读配置");
-        let report = sql_gate(&config, &scanned("export const a = 1;\n"));
-        assert!(!report.passed(), "字典读不到必须拦");
         assert!(
-            report.findings[0].message.contains("读不到"),
+            relaxed.notes[0].contains("已放行 2 处"),
             "{:?}",
-            report.findings
+            relaxed.notes
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

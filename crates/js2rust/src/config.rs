@@ -203,20 +203,17 @@ impl Default for Gates {
     }
 }
 
-/// `[sql]` —— G3 的字典来源。
+/// `[sql]` —— G3 的放行名单。
+///
+/// G3 只判一件事：这条 SQL 是不是拼出来的。表名/列名/语句结构不做静态判定——
+/// 静态 SQL 一旦改成由 Rust 宿主函数封装（`sqlx::query!` 那一侧），sqlx 的编译期
+/// 校验自然覆盖它，JS 侧只剩「有没有拼串」这件 sqlx 原理上管不了的事。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqlCfg {
-    /// DDL 文件（相对配置文件目录；`CREATE TABLE` 会被读成「表 → 列」）。
-    /// 空 = 只做拼串与「改删无 where」两类判定，不校验表名。
-    #[serde(default)]
-    pub schema: Vec<String>,
     /// 已知且认可的动态 SQL 站点（`路径:行号`）。key 精确到行：行一动就得重新审。
     #[serde(default)]
     pub allow: Vec<String>,
-    /// schema 之外的表（数仓外表、临时表之类），表名校验时视为存在。
-    #[serde(default)]
-    pub extra_tables: Vec<String>,
 }
 
 /// `[bundle]`
@@ -337,15 +334,6 @@ impl Config {
         self.base.join(&self.typing.baseline)
     }
 
-    /// G3 的 DDL 文件绝对路径（相对配置文件目录）。
-    pub fn sql_schema_paths(&self) -> Vec<PathBuf> {
-        self.sql
-            .schema
-            .iter()
-            .map(|item| self.base.join(item))
-            .collect()
-    }
-
     /// 配置指纹（G1–G4 的判据都在这份文件里，改了就得重跑）。
     pub fn fingerprint(&self) -> String {
         let mut text = String::new();
@@ -364,13 +352,6 @@ impl Config {
             self.gates.sql.label(),
             self.gates.typing.label()
         ));
-        // DDL 是 G3 的字典：改了建表就必须重跑门禁，所以内容进指纹。
-        for path in self.sql_schema_paths() {
-            let digest = std::fs::read(&path)
-                .map(|bytes| crate::sha256::hex(&bytes))
-                .unwrap_or_else(|_| "missing".to_string());
-            text.push_str(&format!("sql.schema={}= {digest}\n", path.display()));
-        }
         crate::sha256::hex(text.as_bytes())
     }
 }
@@ -406,7 +387,7 @@ mod tests {
         let config = Config::load(&path).expect("v4 应通过");
         assert_eq!(config.gates.host, Level::Error, "host 门缺省 error");
         assert_eq!(config.gates.sql, Level::Error, "sql 门缺省 error（已定档）");
-        assert!(config.sql.schema.is_empty(), "[sql].schema 缺省为空");
+        assert!(config.sql.allow.is_empty(), "[sql].allow 缺省为空");
         assert!(config.host.lookup("plog").is_some(), "别名必须能查到本体");
         assert!(config.host.lookup("gql").expect("gql").is_async);
         let _ = std::fs::remove_dir_all(&dir);

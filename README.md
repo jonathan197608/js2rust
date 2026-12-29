@@ -27,7 +27,7 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 |----|--------|-----------|
 | **G1 宿主契约** | 名字存在 / 参数个数 / `async` 是否 `await` | 运行期静默返回 `null`，最难查的一类 bug |
 | **G2 GraphQL** | 内联串对 `schema.graphql` | 字段写错只表现为「返回空」 |
-| **G3 SQL** | 拼串 / 改删无 `where` / 表名对 DDL | SQL 是 JS 拼出来的：表名写错只表现为「查不到」，拼串则是注入面 |
+| **G3 SQL** | 这条 SQL 是不是拼出来的 | JS 侧执行 SQL 只有 `rows(sql)` 一条通道（无参数位），拼串就是注入面；静态 SQL 交给宿主 `sqlx::query!` 封装后由 sqlx 编译期校验 |
 | **G4 类型债务** | JSDoc 里 `any` 槽只许降不许升 | 清零不现实，但「基线 + 只许降」能长期执行 |
 
 ## 四个包
@@ -73,12 +73,13 @@ js2rust_bridge_macro::bridge!();   // JS2RUST_MANIFEST / JS2RUST_BUNDLE / JS2RUS
 
 见 [`examples/js2rust.toml`](examples/js2rust.toml)（全占位名，无任何业务标识）。
 五段：`[corpus]` 语料 glob、`[host]` 宿主契约、`[gates]` 四道门档位、`[sql]` G3 的
-DDL 与放行名单、`[bundle]` 容器输出。
+放行名单、`[bundle]` 容器输出。
 未知键一律报错（`deny_unknown_fields`）：写错的键静默失效比构建失败贵得多。
 
-G3 定档 `error`，三条判据：`+`/`${…}` 拼出来的 SQL（注入面）、`update`/`delete`
-不带 `where`、`from`/`join`/`into`/`update` 后的表不在 DDL 里（`[sql].extra_tables`
-给数仓外表开口子，`[sql].allow` 精确到 `路径:行号` 放行已知站点）。
+G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合（`[sql].allow` 精确到
+`路径:行号` 放行已知站点，行一动就得重新审）。表名、列名、语句结构不在这里判——
+静态 SQL 改由 Rust 宿主函数封装后，sqlx 的编译期校验自然覆盖，不必维护第二份 DDL
+快照，也不必复刻 `sqlx prepare` 的离线数据。
 
 ## 清单与容器
 
@@ -103,7 +104,7 @@ G3 定档 `error`，三条判据：`+`/`${…}` 拼出来的 SQL（注入面）�
 
 ## 状态（诚实标注）
 
-- **已落地**：G1 宿主契约、G3 SQL（拼串 / 改删无 `where` / 表名对 DDL）、G4 类型债务基线、
+- **已落地**：G1 宿主契约、G3 SQL（拼串）、G4 类型债务基线、
   清单与 `.jshb` 容器格式、`build::emit`、`cargo js2rust` 全部子命令、引擎指纹、语料红线。
 - **未落地（M1）**：G2 的判据（接 `schema.graphql`），以及运行期 `install!` / `call()`
   接进 `rquickjs`。G2 在报告里明确打 `[PEND]`，不会静默放过。
