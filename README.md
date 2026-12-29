@@ -9,7 +9,7 @@ AIGC:
   ReservedCode2: '82577e1d-5b5f-49e3-8d10-1b6957f8ed3d'
 ---
 
-# js2rust — 0.20.2
+# js2rust — 0.20.3
 
 > **与 0.5.x 语义断裂。** 0.5.x 是「把 JS 全量翻译成 Rust」的翻译器，全部版本已 yank；
 > 0.20 起只做两件事：**编译期静态检查** + **运行期内嵌 QuickJS 字节码**。
@@ -37,7 +37,7 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 | `js2rust` | 生成期 | 扫语料、跑四道门、出清单；`build.rs` 里写 `js2rust::build::emit();` |
 | `js2rust-bridge` | 运行期 | `.jshb` 容器读写、引擎指纹、宿主契约；不换引擎、不分叉语义 |
 | `js2rust-bridge-macro` | proc-macro | `bridge!()` 把清单与容器 `include_bytes!` 进消费方编译单元 |
-| `cargo-js2rust` | 命令行 | `cargo js2rust check\|bundle\|manifest\|sites\|report\|baseline\|version` |
+| `cargo-js2rust` | 命令行 | `cargo js2rust check\|bundle\|manifest\|dts\|sites\|report\|baseline\|version` |
 
 外加两个不发布的 crate：`js2rust-audit`（引擎指纹一致性、版本同步、**语料红线**）与
 `js2rust-consumer-smoke`（真实消费方样例：`build.rs` 一句话 + 宏一句话 + `install()` 一句话，
@@ -48,11 +48,11 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 ```toml
 # Cargo.toml
 [build-dependencies]
-js2rust = "0.20.2"
+js2rust = "0.20.3"
 
 [dependencies]
-js2rust-bridge = "0.20.2"
-js2rust-bridge-macro = "0.20.2"
+js2rust-bridge = "0.20.3"
+js2rust-bridge-macro = "0.20.3"
 ```
 
 ```rust
@@ -75,9 +75,14 @@ let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
 消费方自己注册的全局。错误分装配类（容器坏 / 名字不存在 / 指纹不符，启动期就该发现）
 与业务类（脚本抛错、Promise 不落地），见 [`docs/BYTECODE.md`](docs/BYTECODE.md)。
 
-`emit()` 一次办七件事：根目录推导（向上找 `[workspace]`）、逐文件 `rerun-if-changed`、
-构建期跑四道门（error 档不合即 `panic`）、写前比对（内容不变不落盘）、编译字节码并打容器、
-指纹外带（`cargo:rustc-env`：容器 sha256 + 引擎指纹）、成功安静（只在语料为空时 `cargo:warning`）。
+`emit()` 一次办八件事：根目录推导（向上找 `[workspace]`）、逐文件 `rerun-if-changed`、
+构建期跑四道门（error 档不合即 `panic`）、清单写前比对（内容不变不落盘）、编译字节码并打容器、
+生成宿主声明 `$OUT_DIR/js2rust.d.ts`、指纹外带（`cargo:rustc-env`：容器 sha256 + 引擎指纹）、
+成功安静（只在语料为空时 `cargo:warning`）。
+
+`types/js2rust.d.ts` 只声明「有哪些宿主全局、各要几个参数、是不是 Promise」，
+参数与返回值一律 `any`——`[host]` 里没有更细的类型，凭空生成 `interface` 只会给假提示。
+需要把它 include 进 tsconfig（`cargo js2rust dts --out types/js2rust.d.ts` 可手动落一份）。
 
 
 ## 配置（`js2rust.toml` v4）
@@ -116,7 +121,7 @@ G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合�
 
 ## 发布
 
-只由 tag 驱动：`v0.20.2` 与 `Cargo.toml` 版本一致 → 按依赖顺序
+只由 tag 驱动：`v0.20.3` 与 `Cargo.toml` 版本一致 → 按依赖顺序
 `js2rust-bridge → js2rust → js2rust-bridge-macro → cargo-js2rust` 发到 crates.io
 （`.github/workflows/release.yml`）。CI 在 push/PR 上跑 fmt、clippy `-D warnings`、
 单测、脱敏样例体检与 `js2rust-audit`（`.github/workflows/ci.yml`）。
@@ -124,15 +129,19 @@ G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合�
 ## 状态（诚实标注）
 
 - **已落地**：G1 宿主契约、G2 GraphQL（配 `[graphql].schema` 即生效）、G3 SQL（拼串）、
-  G4 类型债务基线、清单与 `.jshb` 容器格式、`build::emit`、`cargo js2rust` 全部子命令、
-  **运行期 `install()` / `call()`（rquickjs + 内嵌字节码，跨文件 import、async 导出、
-  实测引擎指纹）**、语料红线。
-- **未落地**：G2 的 `d.ts` 投影生成（`[host]` → `types/js2rust.d.ts`，属 M2 的剩余项）。
+  G4 类型债务基线、清单与 `.jshb` 容器格式、宿主声明 `js2rust.d.ts`、`build::emit`、
+  `cargo js2rust` 全部子命令、**运行期 `install()` / `call()`（rquickjs + 内嵌字节码，
+  跨文件 import、async 导出、实测引擎指纹）**、语料红线。
+- **不在本仓库范围**：把业务工程的 `js/rust.js` 换成 `js2rust-bridge`——那是消费方自己改
+  一行 `build.rs` + 一行 `bridge!()`，`crates/js2rust-consumer-smoke` 就是这姿势的活文档。
 
-注：0.20.0 发布时运行期与 G2 尚未接线；`install()`/`call()` 从 0.20.2 起提供。
+注：0.20.0 发布时运行期与 G2 尚未接线；`install()`/`call()` 从 0.20.1 起、G2 从 0.20.2 起、
+宿主声明从 0.20.3 起提供。
 
 ## License
 
 MIT
+
+
 
 

@@ -75,6 +75,14 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 生成宿主声明 `js2rust.d.ts`（`[host.funcs]` 的投影）
+    Dts {
+        #[arg(long, default_value = "js2rust.toml")]
+        config: PathBuf,
+        /// 落盘路径；不给则打到 stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// 版本与两个指纹
     Version {
         /// 顺带读配置报指纹；不给则跳过
@@ -189,6 +197,23 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             );
             println!("容器 sha256 {digest}");
             println!("引擎指纹 {}", js2rust::engine_fingerprint_hex());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Dts { config, out } => {
+            let config = Config::load(&config)?;
+            let text = js2rust::dts::text(&config);
+            match out {
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|err| format!("创建 {} 失败：{err}", parent.display()))?;
+                    }
+                    std::fs::write(&path, text.as_bytes())
+                        .map_err(|err| format!("写入 {} 失败：{err}", path.display()))?;
+                    println!("宿主声明已写：{}", path.display());
+                }
+                None => print!("{text}"),
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Version { config } => {

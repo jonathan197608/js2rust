@@ -1,6 +1,6 @@
 //! `build.rs` 一句话：`js2rust::build::emit();`
 //!
-//! 这一层负责七件事，缺一件清单或容器就会陈旧、不可复现（口径照搬同族
+//! 这一层负责八件事，缺一件清单或容器就会陈旧、不可复现（口径照搬同族
 //! `js2rust-predicate/xcheck-core` 的 `build::emit`，那套已经在生产里跑了一年）：
 //!
 //! 1. **根目录推导**：从 `CARGO_MANIFEST_DIR` 向上找最近的 `[workspace]`，不硬编码 `..`；
@@ -9,8 +9,9 @@
 //!    更贵的处理方式；
 //! 4. **清单写前比对**：内容不变不落盘，避免 mtime 抖动引发下游无谓重编；
 //! 5. **容器落盘**：整片语料编成 `$OUT_DIR/js2rust.jshb`（编译不执行，见 `bundle` 模块）；
-//! 6. **指纹外带**：`cargo:rustc-env` 注入清单摘要、容器摘要与引擎指纹，二进制里能自证；
-//! 7. **成功安静**：build script 的 stdout 会被 cargo 缓存重放，每次打一行「已更新」
+//! 6. **宿主声明落盘**：`[host.funcs]` → `$OUT_DIR/js2rust.d.ts`（见 `dts` 模块）；
+//! 7. **指纹外带**：`cargo:rustc-env` 注入清单摘要、容器摘要与引擎指纹，二进制里能自证；
+//! 8. **成功安静**：build script 的 stdout 会被 cargo 缓存重放，每次打一行「已更新」
 //!    只会误导；只有零语料才发 `cargo:warning`。
 
 use std::path::{Path, PathBuf};
@@ -68,6 +69,8 @@ pub struct Summary {
     pub bundle_entries: usize,
     /// 全部字节码的原始大小。
     pub bundle_qbc_bytes: usize,
+    /// 宿主声明落盘路径（`$OUT_DIR/js2rust.d.ts`）。
+    pub dts_path: PathBuf,
 }
 
 /// 生成参数，缺省全部从 cargo 环境变量推导。
@@ -210,6 +213,15 @@ impl Options {
             );
         }
 
+        // 宿主声明：`[host.funcs]` → `$OUT_DIR/js2rust.d.ts`（编辑器识别宿主全局用）。
+        let dts_path = self.out.with_file_name(crate::dts::FILE_NAME);
+        let dts_text = crate::dts::text(&config);
+        let dts_changed = std::fs::read(&dts_path).ok().as_deref() != Some(dts_text.as_bytes());
+        if dts_changed {
+            std::fs::write(&dts_path, dts_text.as_bytes())
+                .map_err(|err| format!("写入 {} 失败：{err}", dts_path.display()))?;
+        }
+
         // 容器：与清单同一份扫描结果，避免「清单说 100 个文件、容器里 99 个」。
         let bundle_path = self.out.with_file_name(crate::bundle::FILE_NAME);
         let (built, bundle_digest) = crate::bundle::write(&config, &scanned, &bundle_path)?;
@@ -230,6 +242,7 @@ impl Options {
             bundle_sha256: bundle_digest,
             bundle_entries: built.entries,
             bundle_qbc_bytes: built.qbc_bytes,
+            dts_path,
         })
     }
 }
@@ -280,6 +293,16 @@ mod tests {
         let first = Options::at(&dir, &out).run().expect("首次");
         assert!(first.changed, "首次必须落盘");
         assert_eq!(first.files, 1);
+        assert!(
+            first.dts_path.is_file(),
+            "宿主声明应当落盘：{}",
+            first.dts_path.display()
+        );
+        assert!(
+            first.bundle_path.is_file(),
+            "容器应当落盘：{}",
+            first.bundle_path.display()
+        );
 
         let second = Options::at(&dir, &out).run().expect("二次");
         assert!(!second.changed, "内容相同不应重写");
@@ -339,7 +362,8 @@ mod tests {
             "schema = \"v4\"\n\n[corpus]\nroot = \".\"\n\n[gates]\ngraphql = \"error\"\ntyping = \"off\"\n",
         )
         .expect("写配置");
-        // G2 还没实现：档位是 error 也不能把构建卡死（报告里会打 warning 说明占位）。
+        // G2 没配 [graphql].schema 时只打 [PEND]：档位是 error 也不能把构建卡死
+        // （报告里会 warning 说明「没配」，绝不假装校验过）。
         let summary = Options::at(&dir, dir.join("out.txt"))
             .run()
             .expect("pending 不阻塞");
