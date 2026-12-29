@@ -118,6 +118,7 @@ impl std::error::Error for CallError {}
 pub struct Registry {
     bundle: Bundle<'static>,
     entries: Entries,
+    aliases: Vec<(&'static str, &'static str)>,
 }
 
 impl Registry {
@@ -131,12 +132,22 @@ impl Registry {
             .iter()
             .map(|entry| (entry.name.to_string(), entry.qbc))
             .collect();
-        Ok(Self { bundle, entries })
+        let aliases = bundle.aliases.clone();
+        Ok(Self {
+            bundle,
+            entries,
+            aliases,
+        })
     }
 
     /// 容器里的全部脚本名（容器顺序）。
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.bundle.entries.iter().map(|entry| entry.name)
+    }
+
+    /// 裸模块名 → 容器条目名的别名条数（fmt 1 容器恒为 0）。
+    pub fn alias_count(&self) -> usize {
+        self.aliases.len()
     }
 
     /// 某个脚本声明的导出名。
@@ -156,6 +167,7 @@ impl Registry {
         runtime.set_loader(
             BundleResolver {
                 entries: self.entries.clone(),
+                aliases: self.aliases.clone(),
             },
             BundleLoader {
                 entries: self.entries.clone(),
@@ -170,6 +182,7 @@ impl Registry {
             .set_loader(
                 BundleResolver {
                     entries: self.entries.clone(),
+                    aliases: self.aliases.clone(),
                 },
                 BundleLoader {
                     entries: self.entries.clone(),
@@ -366,9 +379,10 @@ fn js_error(ctx: &Ctx<'_>, err: JsError) -> CallError {
     }
 }
 
-/// 把 `import "x"` 规范化成容器里的条目名：相对路径按「当前模块所在目录」展开。
+/// 把 `import "x"` 规范化成容器里的条目名：裸名先查别名表，相对路径按「当前模块所在目录」展开。
 struct BundleResolver {
     entries: Entries,
+    aliases: Vec<(&'static str, &'static str)>,
 }
 
 impl Resolver for BundleResolver {
@@ -379,7 +393,10 @@ impl Resolver for BundleResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String, JsError> {
-        let path = resolve(base, name);
+        let path = match self.aliases.iter().find(|(alias, _)| *alias == name) {
+            Some((_, target)) => target.to_string(),
+            None => resolve(base, name),
+        };
         if self.entries.iter().any(|(entry, _)| entry == &path) {
             Ok(path)
         } else {

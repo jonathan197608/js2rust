@@ -1,12 +1,14 @@
 //! `.jshb` 容器：一份二进制里装多个脚本的字节码，运行期按名字取。
 //!
-//! 布局（全部小端）：
+//! 布局（全部小端，**fmt 2**）：
 //!
 //! ```text
 //! magic      [u8;4]  = "JSRB"
-//! fmt        u16     = 1
+//! fmt        u16     = 2（fmt 1 无别名表，仍可读）
 //! flags      u16     bit0 去源码 / bit1 去调试信息
 //! engine_fp  [u8;32] 编译这批字节码的引擎指纹
+//! alias_n    u32     裸模块名别名条数（fmt 1 没有这一段）
+//! alias × alias_n { name_len u32, name bytes, path_len u32, path bytes }
 //! count      u32     条目数
 //! 条目 × count {
 //!   name_len u32, name bytes
@@ -16,14 +18,24 @@
 //! }
 //! ```
 //!
+//! 别名表（`[alias]`）是「裸模块名 → 容器条目名」的桥：语料里
+//! `import { x } from "SyncPub"` 的 `"SyncPub"` 不是路径，运行期 loader 只认
+//! `js/sync.js` 这样的条目名，所以生成期把这层映射一并写进容器，运行期不读配置。
+//!
 //! 只放 `OUT_DIR`，不入库、不进发布包、不跨平台共享：字节码与引擎、
 //! 与目标平台（指针宽度、端序）都绑定，跨平台唯一安全的做法是各自从源码重编。
 
-use crate::engine::{FINGERPRINT_FMT, engine_fingerprint};
+use crate::engine::engine_fingerprint;
 use crate::sha256;
 
 /// 容器 magic。
 pub const MAGIC: [u8; 4] = *b"JSRB";
+
+/// 当前写出的容器格式版本。
+pub const CONTAINER_FMT: u16 = 2;
+
+/// 唯一还能读的旧格式版本：没有别名表（0.20.0–0.20.4 写出的容器）。
+pub const LEGACY_FMT: u16 = 1;
 
 /// flag 位：字节码里已去掉源码文本。
 pub const FLAG_STRIP_SOURCE: u16 = 1 << 0;
@@ -46,8 +58,12 @@ pub struct Entry<'a> {
 /// 解析后的容器（零拷贝，借用原始字节）。
 #[derive(Debug, Clone)]
 pub struct Bundle<'a> {
+    /// 容器格式版本（1 或 2）。
+    pub fmt: u16,
     pub flags: u16,
     pub engine_fp: [u8; 32],
+    /// 裸模块名 → 容器条目名（fmt 1 的容器恒为空）。
+    pub aliases: Vec<(&'a str, &'a str)>,
     pub entries: Vec<Entry<'a>>,
 }
 
@@ -74,7 +90,10 @@ impl std::fmt::Display for BundleError {
             BundleError::Short(what) => write!(f, "容器截断：读 {what} 时字节不够"),
             BundleError::Magic => write!(f, "不是 .jshb 容器（magic 不是 JSRB）"),
             BundleError::Format(fmt) => {
-                write!(f, "容器格式版本 {fmt} 不认识（本版认 {FINGERPRINT_FMT}）")
+                write!(
+                    f,
+                    "容器格式版本 {fmt} 不认识（本版认 {CONTAINER_FMT}，也可读 {LEGACY_FMT}）"
+                )
             }
             BundleError::EngineMismatch { expected, found } => write!(
                 f,
@@ -94,6 +113,14 @@ impl<'a> Bundle<'a> {
     /// 按名字找条目。
     pub fn find(&self, name: &str) -> Option<&Entry<'a>> {
         self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    /// 按裸模块名查别名（`"SyncPub"` → `"js/sync.js"`）。
+    pub fn alias(&self, name: &str) -> Option<&'a str> {
+        self.aliases
+            .iter()
+            .find(|(alias, _)| *alias == name)
+            .map(|(_, path)| *path)
     }
 
     /// 校验引擎指纹；不同即错。
@@ -117,12 +144,25 @@ impl<'a> Bundle<'a> {
             return Err(BundleError::Magic);
         }
         let fmt = cursor.u16("fmt")?;
-        if fmt != FINGERPRINT_FMT {
+        if fmt != CONTAINER_FMT && fmt != LEGACY_FMT {
             return Err(BundleError::Format(fmt));
         }
         let flags = cursor.u16("flags")?;
         let mut engine_fp = [0u8; 32];
         engine_fp.copy_from_slice(cursor.take(32, "engine_fp")?);
+
+        // fmt 1 没有这一段（0.20.0–0.20.4 的容器）。
+        let mut aliases = Vec::new();
+        if fmt >= CONTAINER_FMT {
+            let alias_n = cursor.u32("alias_n")?;
+            aliases.reserve(alias_n as usize);
+            for _ in 0..alias_n {
+                let name = cursor.string("别名")?;
+                let path = cursor.string("别名目标")?;
+                aliases.push((name, path));
+            }
+        }
+
         let count = cursor.u32("count")?;
 
         let mut entries = Vec::with_capacity(count as usize);
@@ -148,8 +188,10 @@ impl<'a> Bundle<'a> {
             return Err(BundleError::Trailing(bytes.len() - cursor.at));
         }
         Ok(Bundle {
+            fmt,
             flags,
             engine_fp,
+            aliases,
             entries,
         })
     }
@@ -163,13 +205,30 @@ pub struct EntryData {
     pub exports: Vec<String>,
 }
 
-/// 生成期：把条目写成一个 `.jshb`（引擎指纹取本 crate 的当前值）。
+/// 生成期：把条目写成一个 `.jshb`（引擎指纹取本 crate 的当前值，无别名表）。
 pub fn write(entries: &[EntryData], flags: u16) -> Vec<u8> {
+    write_with_aliases(entries, flags, &[])
+}
+
+/// 生成期：把条目与别名表写成 `.jshb`（`aliases` 会被按名字排序，保证字节可复现）。
+pub fn write_with_aliases(
+    entries: &[EntryData],
+    flags: u16,
+    aliases: &[(String, String)],
+) -> Vec<u8> {
+    let mut sorted: Vec<&(String, String)> = aliases.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut out = Vec::with_capacity(64 + entries.iter().map(|e| e.qbc.len() + 64).sum::<usize>());
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&FINGERPRINT_FMT.to_le_bytes());
+    out.extend_from_slice(&CONTAINER_FMT.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&engine_fingerprint());
+    out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    for (name, path) in sorted {
+        push_string(&mut out, name);
+        push_string(&mut out, path);
+    }
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for entry in entries {
         push_string(&mut out, &entry.name);
@@ -257,6 +316,37 @@ mod tests {
         );
         assert_eq!(bundle.find("func/other").expect("条目").exports.len(), 0);
         assert!(bundle.verify_engine().is_ok());
+    }
+
+    #[test]
+    fn aliases_round_trip_and_are_sorted() {
+        let aliases = vec![
+            ("SyncPub".to_string(), "js/sync.js".to_string()),
+            ("AsyncPub".to_string(), "js/async.js".to_string()),
+        ];
+        let bytes = write_with_aliases(&sample(), 0, &aliases);
+        let bundle = Bundle::parse(&bytes).expect("解析");
+        assert_eq!(bundle.fmt, CONTAINER_FMT);
+        assert_eq!(
+            bundle.aliases,
+            vec![("AsyncPub", "js/async.js"), ("SyncPub", "js/sync.js")],
+            "别名表按裸名排序"
+        );
+        assert_eq!(bundle.alias("SyncPub"), Some("js/sync.js"));
+        assert_eq!(bundle.alias("Nope"), None);
+    }
+
+    #[test]
+    fn legacy_fmt1_without_aliases_is_still_readable() {
+        // 手工拼一个 fmt 1 容器（0.20.0–0.20.4 的布局），确认老容器还能装。
+        let mut bytes = write(&sample(), 0);
+        bytes[4..6].copy_from_slice(&LEGACY_FMT.to_le_bytes());
+        // fmt 1 没有 alias_n：把 fmt 2 的 alias_n(4 字节 0) 摘掉。
+        bytes.drain(40..44);
+        let bundle = Bundle::parse(&bytes).expect("老容器仍可解析");
+        assert_eq!(bundle.fmt, LEGACY_FMT);
+        assert!(bundle.aliases.is_empty());
+        assert_eq!(bundle.entries.len(), 2);
     }
 
     #[test]

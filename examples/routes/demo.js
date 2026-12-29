@@ -1,3 +1,5 @@
+import { fmt } from "demo";
+
 /**
  * 脱敏样例：只用来验证四道门的取数口径，不含任何业务标识。
  *
@@ -6,7 +8,7 @@
  * @returns {Promise<Object>} 结果
  */
 export async function main(req) {
-  debug(req.id);
+  debug(fmt(req.id));
   const row = await load(req.id);
   const detail = await gql(
     `query Detail($id: ID!) {

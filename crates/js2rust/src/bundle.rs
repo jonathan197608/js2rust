@@ -53,8 +53,20 @@ pub fn build(config: &Config, scan: &Scan) -> Result<Built, String> {
             root.display()
         ));
     }
-    let compiled = compile::compile_sources(
+
+    // 别名表先自检：指向的脚本必须真在语料里，否则运行期会变成「解析不到的模块」。
+    let aliases = config.aliases();
+    for (name, target) in &aliases {
+        if !sources.iter().any(|(entry, _)| entry == target) {
+            return Err(format!(
+                "[alias] {name} = {target}：语料里没有 {target}（[corpus] glob 是否漏了它？别名值写相对语料根的路径，如 js/sync.js）"
+            ));
+        }
+    }
+
+    let compiled = compile::compile_sources_with_aliases(
         &sources,
+        &aliases,
         config.bundle.strip_source,
         config.bundle.strip_debug,
     )?;
@@ -67,6 +79,7 @@ pub fn build(config: &Config, scan: &Scan) -> Result<Built, String> {
         flags |= FLAG_STRIP_DEBUG;
     }
     let qbc_bytes = compiled.iter().map(|(_, qbc)| qbc.len()).sum();
+    let entry_count = compiled.len();
     let entries: Vec<EntryData> = compiled
         .into_iter()
         .map(|(name, qbc)| EntryData {
@@ -77,9 +90,9 @@ pub fn build(config: &Config, scan: &Scan) -> Result<Built, String> {
             exports: Vec::new(),
         })
         .collect();
-    let bytes = js2rust_bridge::bundle::write(&entries, flags);
+    let bytes = js2rust_bridge::bundle::write_with_aliases(&entries, flags, &aliases);
     Ok(Built {
-        entries: entries.len(),
+        entries: entry_count,
         qbc_bytes,
         bytes,
     })
@@ -140,6 +153,43 @@ mod tests {
         assert!(first.qbc_bytes > 0);
         assert_eq!(first.bytes, second.bytes, "同一棵树必须字节一致");
         assert_eq!(&first.bytes[..4], b"JSRB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_pointing_nowhere_is_a_build_error() {
+        let dir = scratch("alias-bad");
+        // 把别名表写进配置，目标脚本不存在
+        let cfg = dir.join("js2rust.toml");
+        let text = std::fs::read_to_string(&cfg).expect("读配置");
+        std::fs::write(&cfg, format!("{text}\n[alias]\nUtilPub = \"js/nope.js\"\n"))
+            .expect("写配置");
+        let config = Config::load(&cfg).expect("读配置");
+        let scan = crate::scan::scan(&config);
+        let err = build(&config, &scan).expect_err("别名指向不存在的脚本必须失败");
+        assert!(err.contains("[alias]"), "{err}");
+        assert!(err.contains("js/nope.js"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_specifier_resolves_through_alias_table() {
+        let dir = scratch("alias-ok");
+        let cfg = dir.join("js2rust.toml");
+        let text = std::fs::read_to_string(&cfg).expect("读配置");
+        std::fs::write(&cfg, format!("{text}\n[alias]\nUtilPub = \"js/util.js\"\n"))
+            .expect("写配置");
+        // 把相对 import 换成裸名：运行期/编译期都得靠别名表解析
+        std::fs::write(
+            dir.join("routes/demo.js"),
+            "import { double } from \"UtilPub\";\nexport async function main(n){ return double(await host_add(n, 1)); }\n",
+        )
+        .expect("写路由脚本");
+        let config = Config::load(&cfg).expect("读配置");
+        let scan = crate::scan::scan(&config);
+        let built = build(&config, &scan).expect("裸名 import 必须能编");
+        assert_eq!(built.entries, 2);
+        assert!(built.bytes.windows(7).any(|w| w == b"UtilPub"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

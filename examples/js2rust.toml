@@ -11,6 +11,16 @@ routes = ["routes/**/*.js"]
 func = ["func/*.js"]
 libs = ["js/*.js"]
 
+# 裸模块名 → 语料内相对路径。语料里 `import { x } from "demo"` 这种裸名要靠它解析，
+# 生成期按它编字节码、并把同一张表写进容器头，运行期 loader 照着查（业务 JS 零改动）。
+[alias]
+demo = "js/util.js"
+
+[host]
+# G1 只认全局（宿主函数）。`routes/demo.js` 里 `fmt(...)` 来自 `import { fmt } from "demo"`，
+# 而 G1 不解析 import 绑定，所以显式忽略——这条也顺带说明「import 来的函数不在 G1 视野内」。
+ignore = ["fmt"]
+
 [host.funcs.gql]
 params = 2
 async = true

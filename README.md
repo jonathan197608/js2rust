@@ -88,10 +88,15 @@ let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
 ## 配置（`js2rust.toml` v4）
 
 见 [`examples/js2rust.toml`](examples/js2rust.toml)（全占位名，无任何业务标识）。
-六段：`[corpus]` 语料 glob、`[host]` 宿主契约、`[gates]` 四道门档位、`[sql]` G3 的
-放行名单、`[graphql]` G2 的 SDL 与放行名单、`[bundle]` 字节码选项（`out` 只被
+七段：`[corpus]` 语料 glob、`[alias]` 裸模块名 → 语料内路径、`[host]` 宿主契约、`[gates]` 四道门档位、
+`[sql]` G3 的放行名单、`[graphql]` G2 的 SDL 与放行名单、`[bundle]` 字节码选项（`out` 只被
 `cargo js2rust bundle` 用；消费方走 `build.rs` 时容器固定落 `$OUT_DIR/js2rust.jshb`）。
 未知键一律报错（`deny_unknown_fields`）：写错的键静默失效比构建失败贵得多。
+
+`[alias]` 是给「语料用裸名 import」的项目准备的：`import { x } from "SyncPub"` 里的 `"SyncPub"`
+在 QuickJS 眼里就是模块名，而容器条目名是 `js/sync.js`。把映射写进配置后，生成期按它解析
+import、并把同一张表写进容器头（fmt 2），运行期 loader 照着查——**业务 JS 一行不改**。
+别名指向不存在的脚本即构建失败。老容器（fmt 1，无别名表）仍可装。
 
 G2 不给 `[graphql].schema` 就打 `[PEND]`（不假装校验过）；给了就把每处内联串对 SDL
 校验。含 `${…}` 插值的串按**骨架**校验（引号内插值换成 `x`、参数位换成 `0`、整段字段位

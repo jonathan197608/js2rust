@@ -95,7 +95,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cargo-js2rust"
-version = "0.20.4"
+version = "0.20.5"
 dependencies = [
  "clap",
  "js2rust",
@@ -482,7 +482,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "js2rust"
-version = "0.20.4"
+version = "0.20.5"
 dependencies = [
  "graphql-parser",
  "js2rust-bridge",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "js2rust-audit"
-version = "0.20.4"
+version = "0.20.5"
 dependencies = [
  "js2rust",
  "js2rust-bridge",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "js2rust-bridge"
-version = "0.20.4"
+version = "0.20.5"
 dependencies = [
  "relative-path 1.9.3",
  "rquickjs",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "js2rust-bridge-macro"
-version = "0.20.4"
+version = "0.20.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "js2rust-consumer-smoke"
-version = "0.20.4"
+version = "0.20.5"
 dependencies = [
  "futures",
  "js2rust",

@@ -296,6 +296,13 @@ pub struct Config {
     pub schema: String,
     #[serde(default)]
     pub corpus: Corpus,
+    /// `[alias]`：**裸模块名 → 语料内相对路径**。
+    ///
+    /// 语料里 `import { x } from "SyncPub"` 这种裸名（不是相对路径）在 QuickJS 里是
+    /// 模块名本身，运行期 loader 只认容器条目名（`js/sync.js`）。这张表就是两者之间的
+    /// 桥：生成期按它解析 import、并把它写进容器头，运行期 loader 照着查，业务侧零改动。
+    #[serde(default)]
+    pub alias: BTreeMap<String, String>,
     #[serde(default)]
     pub host: Host,
     #[serde(default)]
@@ -380,7 +387,19 @@ impl Config {
         if let Some(schema) = &self.graphql.schema {
             text.push_str(&format!("graphql.schema={schema}\n"));
         }
+        // 别名表决定 import 解析与容器内容，进指纹。
+        for (name, path) in &self.alias {
+            text.push_str(&format!("alias.{name}={path}\n"));
+        }
         crate::sha256::hex(text.as_bytes())
+    }
+
+    /// 别名表（**按裸名排序**，保证容器字节可复现）。
+    pub fn aliases(&self) -> Vec<(String, String)> {
+        self.alias
+            .iter()
+            .map(|(name, path)| (name.clone(), path.clone()))
+            .collect()
     }
 }
 

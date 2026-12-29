@@ -1,4 +1,4 @@
-# js2rust 0.20.4 — workspace root
+# js2rust 0.20.5 — workspace root
 #
 # 语义与 0.5.x 断裂：0.5.x 是「JS 全量转译成 Rust」的翻译器（已 yank）。
 # 0.20 起改为两条腿：
@@ -24,7 +24,7 @@ members = [
 exclude = ["znpt_graphql"]
 
 [workspace.package]
-version = "0.20.4"
+version = "0.20.5"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -57,9 +57,9 @@ relative-path = "1"
 futures = "0.3"
 
 # 内部互引：版本 + 路径双写，本地用路径、发布解析版本。
-js2rust = { version = "0.20.4", path = "crates/js2rust" }
-js2rust-bridge = { version = "0.20.4", path = "crates/js2rust-bridge" }
-js2rust-bridge-macro = { version = "0.20.4", path = "crates/js2rust-bridge-macro" }
+js2rust = { version = "0.20.5", path = "crates/js2rust" }
+js2rust-bridge = { version = "0.20.5", path = "crates/js2rust-bridge" }
+js2rust-bridge-macro = { version = "0.20.5", path = "crates/js2rust-bridge-macro" }
 
 
 

@@ -54,11 +54,27 @@ pub fn compile_sources(
     strip_source: bool,
     strip_debug: bool,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    compile_sources_with_aliases(sources, &[], strip_source, strip_debug)
+}
+
+/// 批量编译（带**裸模块名别名表**）。
+///
+/// `aliases` 是 `(裸模块名, 容器条目名)`，例如 `("SyncPub", "js/sync.js")`。语料里
+/// `import { x } from "SyncPub"` 在 QuickJS 眼里模块名就是 `SyncPub`，不给映射表这里
+/// 直接报 `语料里没有这个模块`。
+pub fn compile_sources_with_aliases(
+    sources: &[(String, String)],
+    aliases: &[(String, String)],
+    strip_source: bool,
+    strip_debug: bool,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
     let runtime = Runtime::new().map_err(|err| format!("起 QuickJS 运行期失败：{err}"))?;
     let table: HashMap<String, String> = sources.iter().cloned().collect();
+    let alias_table: HashMap<String, String> = aliases.iter().cloned().collect();
     runtime.set_loader(
         SourceResolver {
             sources: table.clone(),
+            aliases: alias_table.clone(),
         },
         SourceLoader { sources: table },
     );
@@ -109,9 +125,10 @@ fn write_options(strip_source: bool, strip_debug: bool) -> WriteOptions {
     }
 }
 
-/// 编译期解析 `import`：相对路径按当前模块目录展开，只认源码表里的名字。
+/// 编译期解析 `import`：先查裸名别名表，再按当前模块目录展开相对路径；只认源码表里的名字。
 struct SourceResolver {
     sources: HashMap<String, String>,
+    aliases: HashMap<String, String>,
 }
 
 impl Resolver for SourceResolver {
@@ -122,14 +139,20 @@ impl Resolver for SourceResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String, JsError> {
-        let path = resolve(base, name);
+        let path = if let Some(mapped) = self.aliases.get(name) {
+            mapped.clone()
+        } else {
+            resolve(base, name)
+        };
         if self.sources.contains_key(&path) {
             Ok(path)
         } else {
             Err(JsError::new_resolving_message(
                 base,
                 name,
-                format!("语料里没有这个模块（规范化后为 {path}）；[corpus] glob 是否漏了它？"),
+                format!(
+                    "语料里没有这个模块（规范化后为 {path}）；[corpus] glob 是否漏了它？裸名要靠 [alias] 映射"
+                ),
             ))
         }
     }

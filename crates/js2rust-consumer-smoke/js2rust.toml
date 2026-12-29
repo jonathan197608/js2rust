@@ -4,6 +4,11 @@ schema = "v4"
 [corpus]
 root = "tests/fixtures"
 
+# 裸模块名 → 语料内相对路径（业务里 import { x } from "SyncPub" 就是这种形状）。
+# 生成期按它解析 import，并写进容器头；运行期 loader 照着查，业务 JS 零改动。
+[alias]
+UtilPub = "js/util.js"
+
 [host.funcs.add]
 params = 2
 # add 是同步函数（返回 number，不是 Promise），所以调用点 await 与否都不报错
