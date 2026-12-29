@@ -216,6 +216,21 @@ pub struct SqlCfg {
     pub allow: Vec<String>,
 }
 
+/// `[graphql]` —— G2 的 schema 与放行名单。
+///
+/// `schema` 指向一份 SDL（`schema.graphql` / `*.graphql` 导出物）。不给 `schema` 时
+/// G2 只打 `[PEND]`：宁可明说「没配」，也不要假装校验过。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphqlCfg {
+    /// SDL 路径（相对配置文件目录）。
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// 已知且认可的站点（`路径:行号`），精确到行。
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
 /// `[bundle]` —— 内嵌字节码容器。
 ///
 /// 容器文件路径是**固定**的 `$OUT_DIR/js2rust.jshb`：`include_bytes!` 里没法读配置，
@@ -288,6 +303,8 @@ pub struct Config {
     #[serde(default)]
     pub sql: SqlCfg,
     #[serde(default)]
+    pub graphql: GraphqlCfg,
+    #[serde(default)]
     pub bundle: Bundle,
     #[serde(default)]
     pub typing: Typing,
@@ -333,6 +350,14 @@ impl Config {
         self.base.join(&self.typing.baseline)
     }
 
+    /// G2 的 SDL 绝对路径（没配就是 `None`）。
+    pub fn schema_path(&self) -> Option<PathBuf> {
+        self.graphql
+            .schema
+            .as_deref()
+            .map(|rel| self.base.join(rel))
+    }
+
     /// 配置指纹（G1–G4 的判据都在这份文件里，改了就得重跑）。
     pub fn fingerprint(&self) -> String {
         let mut text = String::new();
@@ -351,6 +376,10 @@ impl Config {
             self.gates.sql.label(),
             self.gates.typing.label()
         ));
+        // G2 的档位一动、schema 一换，判据就变了；把路径（不是内容）折进指纹。
+        if let Some(schema) = &self.graphql.schema {
+            text.push_str(&format!("graphql.schema={schema}\n"));
+        }
         crate::sha256::hex(text.as_bytes())
     }
 }

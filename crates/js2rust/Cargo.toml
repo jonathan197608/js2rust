@@ -27,3 +27,4 @@ serde_json.workspace = true
 toml.workspace = true
 walkdir.workspace = true
 js2rust-bridge.workspace = true
+graphql-parser = "0.4"

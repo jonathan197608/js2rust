@@ -27,6 +27,8 @@ returns = "void"
 
 [gates]
 host = "error"
+# G2 对内联 GraphQL 串做 schema 校验（字段 / 必填参数 / 叶子与选择集 / 枚举 / 变量）。
+# 没配 [graphql].schema 时 G2 打 [PEND]，不会假装校验过。
 graphql = "warn"
 # G3 定档 error：只判一条——SQL 是不是拼出来的（`+` 或 `${…}`）。
 # 表名/列名/语句结构不判：静态 SQL 改由宿主 `sqlx::query!` 封装后，编译期校验自然覆盖。
@@ -35,6 +37,12 @@ typing = "off"
 
 [sql]
 # 已知且认可的动态 SQL 站点，键精确到 `路径:行号`：行一动就得重新审。
+# allow = ["routes/demo.js:12"]
+
+[graphql]
+# SDL 文件（相对本配置文件）。脱敏样例只覆盖 demo.js 里的那一条查询。
+schema = "schema.graphql"
+# 已知且认可的站点，键精确到 `路径:行号`。
 # allow = ["routes/demo.js:12"]
 
 [typing]

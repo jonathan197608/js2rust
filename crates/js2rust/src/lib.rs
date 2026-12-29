@@ -14,6 +14,7 @@ pub mod build;
 pub mod bundle;
 pub mod config;
 pub mod gate;
+pub mod graphql;
 pub mod manifest;
 pub mod scan;
 

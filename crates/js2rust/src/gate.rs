@@ -93,7 +93,7 @@ impl GateReport {
 pub fn run(config: &Config, scan: &Scan) -> Vec<GateReport> {
     vec![
         host_gate(config, scan),
-        pending_gate(config, Gate::Graphql),
+        graphql_gate(config, scan),
         sql_gate(config, scan),
         typing_gate(config, scan),
     ]
@@ -187,21 +187,157 @@ fn host_gate(config: &Config, scan: &Scan) -> GateReport {
 
 // ------------------------------------------------------------------ G2 / G3
 
-fn pending_gate(config: &Config, gate: Gate) -> GateReport {
-    let level = match gate {
-        Gate::Graphql => config.gates.graphql,
-        Gate::Sql => config.gates.sql,
-        _ => Level::Off,
-    };
-    let mut report = GateReport::new(gate, level);
-    if level == Level::Off {
+/// G2 内联 GraphQL：把每一处内联串对一份 SDL 校验（字段 / 必填参数 / 叶子与选择集 / 枚举 / 变量）。
+///
+/// 两条「不假装」的规则：
+///
+/// 1. **没配 `[graphql].schema` 就打 `[PEND]`**，不假装校验过；
+/// 2. **含插值的串按骨架校验**：把插值从骨架里摘掉（在引号内换成 `x`、在引号外直接删），
+///    解析得过就照常判字段；解析不过只记账不报——插值可能代表整段字段/参数，
+///    摘不干净是正常的，报出来就是误判。
+fn graphql_gate(config: &Config, scan: &Scan) -> GateReport {
+    let mut report = GateReport::new(Gate::Graphql, config.gates.graphql);
+    if config.gates.graphql == Level::Off {
         return report;
     }
-    report.pending = true;
+
+    let Some(path) = config.schema_path() else {
+        report.pending = true;
+        report
+            .notes
+            .push("未配置 [graphql].schema，G2 未生效（报告打 [PEND]，不会静默放过）".to_string());
+        return report;
+    };
+
+    let schema = match crate::graphql::Schema::load(&path) {
+        Ok(schema) => schema,
+        Err(err) => {
+            // schema 读不到/读不懂是配置错误，不该被档位 warn 藏起来。
+            report.findings.push(Finding {
+                path: path.display().to_string(),
+                line: 0,
+                message: err,
+            });
+            report
+                .notes
+                .push("schema 不可用，本轮没有任何内联串被校验".to_string());
+            return report;
+        }
+    };
+
+    let allow: std::collections::BTreeSet<&str> =
+        config.graphql.allow.iter().map(String::as_str).collect();
+
+    let mut static_sites = 0usize;
+    let mut dynamic_sites = 0usize;
+    let mut checked = 0usize;
+    let mut skipped = 0usize;
+    let mut allowed = 0usize;
+
+    for unit in &scan.units {
+        for site in unit
+            .strings
+            .iter()
+            .filter(|site| site.kind == StrKind::Graphql)
+        {
+            let at = format!("{}:{}", unit.rel, site.line);
+            if allow.contains(at.as_str()) {
+                allowed += 1;
+                continue;
+            }
+            if site.dynamic {
+                dynamic_sites += 1;
+            } else {
+                static_sites += 1;
+            }
+
+            let text = if site.dynamic {
+                skeleton(&site.text)
+            } else {
+                site.text.clone()
+            };
+            match crate::graphql::validate(&schema, &text) {
+                Ok(errors) => {
+                    checked += 1;
+                    let hint = if site.dynamic {
+                        "（动态拼接，按骨架校验）"
+                    } else {
+                        ""
+                    };
+                    for error in errors {
+                        report.findings.push(Finding {
+                            path: unit.rel.clone(),
+                            line: site.line,
+                            message: format!("内联 GraphQL 不合{hint}：{error}"),
+                        });
+                    }
+                }
+                Err(err) => {
+                    // 解析不了只在「确定是 GraphQL」时报错：`classify` 会把 `{ ... }`
+                    // 这种对象字面量也算成候选站点，把它当语法错报出来就是误判。
+                    if site.dynamic || !certain_graphql(&site.text) {
+                        skipped += 1;
+                    } else {
+                        checked += 1;
+                        report.findings.push(Finding {
+                            path: unit.rel.clone(),
+                            line: site.line,
+                            message: format!("内联 GraphQL 不合：{err}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    report.notes.push(format!(
+        "内联 GraphQL 站点 {} 处（静态 {static_sites} / 动态 {dynamic_sites}）；\
+         schema {} 个类型，校验 {checked} 处，跳过 {skipped} 处，已放行 {allowed} 处",
+        static_sites + dynamic_sites,
+        schema.type_count
+    ));
+
+    report.findings.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then(a.line.cmp(&b.line))
+            .then(a.message.cmp(&b.message))
+    });
     report
-        .notes
-        .push("本轮未实现（M1 接 schema.graphql）；档位已生效但只占位，不会静默放过".to_string());
-    report
+}
+
+/// 「确定是 GraphQL」：以显式操作关键字开头。裸 `{ ... }` 只是候选，不作断言。
+fn certain_graphql(text: &str) -> bool {
+    let head = text.trim_start().to_ascii_lowercase();
+    ["query", "mutation", "subscription", "fragment"]
+        .iter()
+        .any(|keyword| {
+            head.strip_prefix(keyword)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == '{'))
+        })
+}
+
+/// 把 `${…}` 这类插值从 GraphQL 骨架里摘掉，尽量让骨架仍是合法文档：
+///
+/// - 引号内（`code: "${…}"`）→ 换成 `x`；
+/// - 参数值位或列表项（前一个非空字符是 `:` `,` `(` `[`）→ 换成 `0`
+///   （`input: [${…}]` → `input: [0]`）；
+/// - 其余（典型是整段字段 `${fields}`）→ 直接删，删完若语法不成立就按动态站点跳过。
+fn skeleton(text: &str) -> String {
+    const MARK: &str = "${…}";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(MARK) {
+        out.push_str(&rest[..index]);
+        match out.trim_end().chars().last() {
+            Some('"') | Some('\'') | Some('`') => out.push('x'),
+            Some(':' | ',' | '(' | '[') => out.push('0'),
+            _ => {}
+        }
+        rest = &rest[index + MARK.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// G3 内联 SQL：只判一件事——**这条 SQL 是不是拼出来的**（`${…}` 插值或 `+` 拼串）。
@@ -393,6 +529,22 @@ mod tests {
     }
 
     #[test]
+    fn skeleton_keeps_quoted_values_and_drops_list_placeholders() {
+        assert_eq!(
+            skeleton("query Q { order(code: \"${…}\") { id } }"),
+            "query Q { order(code: \"x\") { id } }"
+        );
+        assert_eq!(
+            skeleton("mutation M { upsert(input: [${…}]) { id } }"),
+            "mutation M { upsert(input: [0]) { id } }"
+        );
+        assert_eq!(
+            skeleton("query Q { order(id: ${…}) { id } }"),
+            "query Q { order(id: 0) { id } }"
+        );
+    }
+
+    #[test]
     fn arity_and_await_are_caught() {
         let scan = scanned(
             "export async function main(req) {\n  const a = await gql(\"q\", req);\n  const b = gql(\"q\", req, 3);\n  return a;\n}\n",
@@ -429,9 +581,65 @@ mod tests {
             &config("pending", true, false),
             &scanned("export const a = 1;\n"),
         );
-        assert!(reports[1].pending, "G2 应标 pending");
+        assert!(reports[1].pending, "没配 schema 时 G2 应标 pending");
         assert!(!reports[2].pending, "G3 已实现，不该再 pending");
         assert!(reports[1].passed(), "pending 不算失败（档位 warn）");
+    }
+
+    /// G2：配了 schema 就真校验；字段写错要报，`allow` 精确到行才放行。
+    #[test]
+    fn graphql_gate_checks_fields_and_honours_allow() {
+        let dir = std::env::temp_dir().join(format!("js2rust-g2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        std::fs::write(
+            dir.join("schema.graphql"),
+            "type Query { order(id: ID!): Order }\ntype Order { id: ID! code: String! }\n",
+        )
+        .expect("写 schema");
+        let path = dir.join("js2rust.toml");
+        std::fs::write(
+            &path,
+            "schema = \"v4\"\n\n[gates]\nhost = \"off\"\nsql = \"off\"\ntyping = \"off\"\ngraphql = \"error\"\n\n[graphql]\nschema = \"schema.graphql\"\n",
+        )
+        .expect("写配置");
+        let config = Config::load(&path).expect("读配置");
+
+        let scan = scanned(
+            "export function main(id) {\n\
+             const a = \"query { order(id: 1) { id code } }\";\n\
+             const b = `query { order(id: ${id}) { id nope } }`;\n\
+             return [a, b];\n}\n",
+        );
+        let report = graphql_gate(&config, &scan);
+        assert!(!report.passed(), "error 档有不合就必须不过");
+        let text = report
+            .findings
+            .iter()
+            .map(|f| format!("{}:{} {}", f.path, f.line, f.message))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(text.contains("nope"), "{text}");
+        assert!(!text.contains("字段 id 不在"), "合法字段不该报：{text}");
+        assert!(
+            report.notes[0].contains("静态 1 / 动态 1"),
+            "{:?}",
+            report.notes
+        );
+
+        let path2 = dir.join("js2rust-allow.toml");
+        std::fs::write(
+            &path2,
+            "schema = \"v4\"\n\n[gates]\nhost = \"off\"\nsql = \"off\"\ntyping = \"off\"\ngraphql = \"error\"\n\n[graphql]\nschema = \"schema.graphql\"\nallow = [\"routes/a.js:3\"]\n",
+        )
+        .expect("写配置");
+        let relaxed = graphql_gate(&Config::load(&path2).expect("读配置"), &scan);
+        assert!(relaxed.findings.is_empty(), "{:?}", relaxed.findings);
+        assert!(
+            relaxed.notes[0].contains("已放行 1 处"),
+            "{:?}",
+            relaxed.notes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// G3 只判拼串：模板插值与 `+` 拼接都要拦，纯静态串放过；`allow` 精确到行才生效。

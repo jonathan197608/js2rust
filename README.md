@@ -9,7 +9,7 @@ AIGC:
   ReservedCode2: '82577e1d-5b5f-49e3-8d10-1b6957f8ed3d'
 ---
 
-# js2rust — 0.20.1
+# js2rust — 0.20.2
 
 > **与 0.5.x 语义断裂。** 0.5.x 是「把 JS 全量翻译成 Rust」的翻译器，全部版本已 yank；
 > 0.20 起只做两件事：**编译期静态检查** + **运行期内嵌 QuickJS 字节码**。
@@ -26,7 +26,7 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 | 门 | 查什么 | 不查的代价 |
 |----|--------|-----------|
 | **G1 宿主契约** | 名字存在 / 参数个数 / `async` 是否 `await` | 运行期静默返回 `null`，最难查的一类 bug |
-| **G2 GraphQL** | 内联串对 `schema.graphql` | 字段写错只表现为「返回空」 |
+| **G2 GraphQL** | 内联串对 `schema.graphql`：字段在不在、必填参数有没有漏、叶子/复合的选择集对不对、枚举值对不对、变量有没有声明 | 字段写错只表现为「返回空」 |
 | **G3 SQL** | 这条 SQL 是不是拼出来的 | JS 侧执行 SQL 只有 `rows(sql)` 一条通道（无参数位），拼串就是注入面；静态 SQL 交给宿主 `sqlx::query!` 封装后由 sqlx 编译期校验 |
 | **G4 类型债务** | JSDoc 里 `any` 槽只许降不许升 | 清零不现实，但「基线 + 只许降」能长期执行 |
 
@@ -48,11 +48,11 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 ```toml
 # Cargo.toml
 [build-dependencies]
-js2rust = "0.20.1"
+js2rust = "0.20.2"
 
 [dependencies]
-js2rust-bridge = "0.20.1"
-js2rust-bridge-macro = "0.20.1"
+js2rust-bridge = "0.20.2"
+js2rust-bridge-macro = "0.20.2"
 ```
 
 ```rust
@@ -83,10 +83,17 @@ let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
 ## 配置（`js2rust.toml` v4）
 
 见 [`examples/js2rust.toml`](examples/js2rust.toml)（全占位名，无任何业务标识）。
-五段：`[corpus]` 语料 glob、`[host]` 宿主契约、`[gates]` 四道门档位、`[sql]` G3 的
-放行名单、`[bundle]` 字节码选项（`out` 只被 `cargo js2rust bundle` 用；消费方走
-`build.rs` 时容器固定落 `$OUT_DIR/js2rust.jshb`）。
+六段：`[corpus]` 语料 glob、`[host]` 宿主契约、`[gates]` 四道门档位、`[sql]` G3 的
+放行名单、`[graphql]` G2 的 SDL 与放行名单、`[bundle]` 字节码选项（`out` 只被
+`cargo js2rust bundle` 用；消费方走 `build.rs` 时容器固定落 `$OUT_DIR/js2rust.jshb`）。
 未知键一律报错（`deny_unknown_fields`）：写错的键静默失效比构建失败贵得多。
+
+G2 不给 `[graphql].schema` 就打 `[PEND]`（不假装校验过）；给了就把每处内联串对 SDL
+校验。含 `${…}` 插值的串按**骨架**校验（引号内插值换成 `x`、参数位换成 `0`、整段字段位
+删掉），骨架解析不成就只记账不报——插值本来就可能代表整段字段，硬报就是误判。
+实测量级（433 文件语料）：858 处 GraphQL 站点，静态 63 / 动态 795，校验 561 处、
+跳过 297 处，报出的不合集中在 1 个动态站点（schema 的 `Facet` 与运行期动态字段不一致，
+属"看这里"而非"写错了"，可用 `[graphql].allow` 精确到行放行）。
 
 G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合（`[sql].allow` 精确到
 `路径:行号` 放行已知站点，行一动就得重新审）。表名、列名、语句结构不在这里判——
@@ -109,22 +116,23 @@ G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合�
 
 ## 发布
 
-只由 tag 驱动：`v0.20.1` 与 `Cargo.toml` 版本一致 → 按依赖顺序
+只由 tag 驱动：`v0.20.2` 与 `Cargo.toml` 版本一致 → 按依赖顺序
 `js2rust-bridge → js2rust → js2rust-bridge-macro → cargo-js2rust` 发到 crates.io
 （`.github/workflows/release.yml`）。CI 在 push/PR 上跑 fmt、clippy `-D warnings`、
 单测、脱敏样例体检与 `js2rust-audit`（`.github/workflows/ci.yml`）。
 
 ## 状态（诚实标注）
 
-- **已落地**：G1 宿主契约、G3 SQL（拼串）、G4 类型债务基线、
-  清单与 `.jshb` 容器格式、`build::emit`、`cargo js2rust` 全部子命令、
+- **已落地**：G1 宿主契约、G2 GraphQL（配 `[graphql].schema` 即生效）、G3 SQL（拼串）、
+  G4 类型债务基线、清单与 `.jshb` 容器格式、`build::emit`、`cargo js2rust` 全部子命令、
   **运行期 `install()` / `call()`（rquickjs + 内嵌字节码，跨文件 import、async 导出、
   实测引擎指纹）**、语料红线。
-- **未落地**：G2 的判据（接 `schema.graphql`）。G2 在报告里明确打 `[PEND]`，不会静默放过。
+- **未落地**：G2 的 `d.ts` 投影生成（`[host]` → `types/js2rust.d.ts`，属 M2 的剩余项）。
 
-注：0.20.0 发布时运行期尚未接线（只有容器格式与指纹），`install()`/`call()` 从 0.20.1 起提供。
+注：0.20.0 发布时运行期与 G2 尚未接线；`install()`/`call()` 从 0.20.2 起提供。
 
 ## License
 
 MIT
+
 

@@ -1,0 +1,17 @@
+# 脱敏样例 schema：只覆盖 examples/routes/demo.js 里那一条查询。
+#
+# 用法：`[graphql].schema = "schema.graphql"`（相对 js2rust.toml）。
+# 真实项目里换成网关导出的 SDL（`schema.graphql` / `*.graphql`），一个文件即可。
+
+schema {
+  query: Query
+}
+
+type Query {
+  item(id: ID!): Item
+}
+
+type Item {
+  id: ID!
+  name: String!
+}
