@@ -34,7 +34,7 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 
 | crate | 角色 | 一句话 |
 |-------|------|--------|
-| `js2rust` | 生成期 | 扫语料、跑四道门、出清单；`build.rs` 里写 `js2rust::build::emit();` |
+| `js2rust` | 生成期 | 扫语料、跑五道门、出清单；`build.rs` 里写 `js2rust::build::emit();` |
 | `js2rust-bridge` | 运行期 | `.jshb` 容器读写、引擎指纹、宿主契约；不换引擎、不分叉语义 |
 | `js2rust-bridge-macro` | proc-macro | `bridge!()` 把清单与容器 `include_bytes!` 进消费方编译单元 |
 | `cargo-js2rust` | 命令行 | `cargo js2rust check\|bundle\|manifest\|dts\|sites\|report\|baseline\|version` |
@@ -97,7 +97,7 @@ let out: i64 = hello.r#main(&ctx, (3,))?;
 
 `emit()` 一次办八件事：根目录推导（向上找 `[workspace]`）、`rerun-if-changed`（配置、
 `JS2RUST_CONFIG`、语料根**目录**——目录是递归监视的，不逐文件刷日志）、
-构建期跑四道门（error 档不合即 `panic`）、清单写前比对（内容不变不落盘）、编译字节码并打容器、
+构建期跑五道门（error 档不合即 `panic`）、清单写前比对（内容不变不落盘）、编译字节码并打容器、
 生成宿主声明 `$OUT_DIR/js2rust.d.ts`、指纹外带（`cargo:rustc-env`：容器 sha256 + 引擎指纹）、
 成功安静（只在语料为空时 `cargo:warning`）。容器写完会用运行期的读法自读一遍，
 写/读格式一漂移就在构建期炸，而不是等线上 `install()`。
@@ -110,8 +110,9 @@ let out: i64 = hello.r#main(&ctx, (3,))?;
 ## 配置（`js2rust.toml` v4）
 
 见 [`examples/js2rust.toml`](examples/js2rust.toml)（全占位名，无任何业务标识）。
-八段：`[corpus]` 语料 glob、`[alias]` 裸模块名 → 语料内路径、`[host]` 宿主契约、`[gates]` 四道门档位、
+九段：`[corpus]` 语料 glob、`[alias]` 裸模块名 → 语料内路径、`[host]` 宿主契约、`[gates]` 五道门档位、
 `[sql]` G3 的放行名单、`[graphql]` G2 的 SDL 与放行名单、`[typing]` G4 的基线路径、
+`[contract]` G5 模块契约（`quickjs` 复核开关、`entries` 入口导出约定）、
 `[bundle]` 字节码选项（`out` 只被 `cargo js2rust bundle` 用；消费方走 `build.rs` 时容器固定落
 `$OUT_DIR/js2rust.jshb`）。
 未知键一律报错（`deny_unknown_fields`）：写错的键静默失效比构建失败贵得多。
@@ -120,6 +121,13 @@ let out: i64 = hello.r#main(&ctx, (3,))?;
 在 QuickJS 眼里就是模块名，而容器条目名是 `js/sync.js`。把映射写进配置后，生成期按它解析
 import、并把同一张表写进容器头（fmt 2），运行期 loader 照着查——**业务 JS 一行不改**。
 别名指向不存在的脚本即构建失败。老容器（fmt 1，无别名表）仍可装。
+
+G5 与 G3 是同一类分工：G3 管「SQL 是不是拼出来的」，G5 管「链接能不能通」。它核对两件事——
+每条 `import { a } from "m"` 的 `a` 是否真在 `m` 的导出里（`export *` 与 `import * as` 静态算不全，
+跳过并计数），以及入口脚本是否导出了约定名（`[contract.entries]` 下按 `kind` 写，**默认不设约定**，
+公库不猜调用方命名）。这类错 QuickJS 只在**实例化**阶段报 `Could not find export 'x' in module 'y'`，
+`Module::declare` 也放过它，所以只能靠静态表核对；`[contract].quickjs` 再让运行期同一个编译器把整片
+语料 `declare` 一遍（编译不执行），兜住「oxc 认、QuickJS 不认」的语法分歧。
 
 G2 不给 `[graphql].schema` 就打 `[PEND]`（不假装校验过）；给了就把每处内联串对 SDL
 校验。含 `${…}` 插值的串按**骨架**校验（引号内插值换成 `x`、参数位换成 `0`、整段字段位

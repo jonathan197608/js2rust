@@ -3,7 +3,7 @@
 `js2rust` 的唯一命令行入口（只做 cargo 子命令，不另发二进制、不给短别名）。
 
 ```sh
-cargo js2rust check    --config js2rust.toml   # 四道门；有 error 档不合即退 1
+cargo js2rust check    --config js2rust.toml   # 五道门；有 error 档不合即退 1
 cargo js2rust manifest --config js2rust.toml   # 打印清单（可 --out 落盘）
 cargo js2rust bundle   --config js2rust.toml   # 编字节码、打 .jshb（只编译不执行）
 cargo js2rust dts      --config js2rust.toml   # 生成 .d.ts（--out 可选）

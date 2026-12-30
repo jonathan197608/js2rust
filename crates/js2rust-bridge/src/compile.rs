@@ -99,6 +99,43 @@ pub fn compile_sources_with_aliases(
     Ok(out)
 }
 
+/// 只**编译**不写字节码：给门禁做「用运行期同一个编译器」的复核。
+///
+/// 与 [`compile_sources_with_aliases`] 共用同一套装载器与别名表，区别只有一处：
+/// **不产出字节码**。因此它既能查「oxc 认、QuickJS 不认」的语法分歧，也能查
+/// `import` 的模块名解析不到（别名表漏了、相对路径写错），又完全不执行脚本。
+///
+/// 返回值是失败清单 `(脚本名, 失败信息)`；空 `Vec` 表示全部通过。
+pub fn check_sources_with_aliases(
+    sources: &[(String, String)],
+    aliases: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let runtime = Runtime::new().map_err(|err| format!("起 QuickJS 运行期失败：{err}"))?;
+    let table: HashMap<String, String> = sources.iter().cloned().collect();
+    if table.len() != sources.len() {
+        return Err("源码表里有重复的脚本名（容器条目名必须唯一）".to_string());
+    }
+    let alias_table: HashMap<String, String> = aliases.iter().cloned().collect();
+    runtime.set_loader(
+        SourceResolver {
+            sources: table.clone(),
+            aliases: alias_table,
+        },
+        SourceLoader { sources: table },
+    );
+    let context = Context::full(&runtime).map_err(|err| format!("建 JS 上下文失败：{err}"))?;
+
+    let mut failures: Vec<(String, String)> = Vec::new();
+    context.with(|ctx| {
+        for (name, source) in sources {
+            if let Err(err) = Module::declare(ctx.clone(), name.clone(), source.clone()) {
+                failures.push((name.clone(), describe(&ctx, err)));
+            }
+        }
+    });
+    Ok(failures)
+}
+
 /// 编一份**不带 import** 的源码（探针与单文件示例用）。
 pub fn to_bytecode(
     name: &str,

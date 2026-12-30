@@ -7,7 +7,7 @@
 //!
 //! | 命令 | 干什么 | 退出码 |
 //! |------|--------|--------|
-//! | `check` | 跑四道门，出结论（CI 主入口） | 通过 0 / error 档不合 1 / 配置或 IO 错 2 |
+//! | `check` | 跑五道门，出结论（CI 主入口） | 通过 0 / error 档不合 1 / 配置或 IO 错 2 |
 //! | `manifest` | 打印/落盘清单（CI 里 diff 用） | 同上（清单只对「过了的门」有意义） |
 //! | `report` | 出 Markdown 体检报告（贴 PR 用） | 同上 |
 //! | `sites` | 列出内联 GraphQL / SQL 站点（迁移排查用） | 总是 0；解析失败只在 stderr 提醒 |
@@ -36,7 +36,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 跑四道门并出结论（CI 主入口）
+    /// 跑五道门并出结论（CI 主入口）
     Check {
         /// 配置文件路径
         #[arg(long, default_value = "js2rust.toml")]

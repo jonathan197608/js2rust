@@ -1,4 +1,4 @@
-//! `js2rust` —— 生成期工具：扫描 JS 语料、跑四道门、出清单与字节码容器。
+//! `js2rust` —— 生成期工具：扫描 JS 语料、跑五道门、出清单与字节码容器。
 //!
 //! 两个使用面共用同一份实现（不允许出现第二份，否则 CI 与 build.rs 会给出两种结论）：
 //!
@@ -13,6 +13,7 @@
 pub mod build;
 pub mod bundle;
 pub mod config;
+pub mod contract;
 pub mod dts;
 pub mod gate;
 pub mod graphql;
@@ -43,7 +44,7 @@ pub struct Report {
     pub sites: usize,
     /// 解析失败（有的话 `passed()` 必为 false）。
     pub failures: Vec<String>,
-    /// 四道门的结果。
+    /// 五道门的结果。
     pub gates: Vec<gate::GateReport>,
     /// 清单全文。
     pub manifest: String,
@@ -68,7 +69,7 @@ impl Report {
     }
 }
 
-/// 跑一次完整体检：读配置 → 扫描 → 四道门 → 出清单。
+/// 跑一次完整体检：读配置 → 扫描 → 五道门 → 出清单。
 pub fn check(config_path: &std::path::Path) -> Result<Report, String> {
     let config = config::Config::load(config_path)?;
     let scan = scan::scan(&config);

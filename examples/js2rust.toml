@@ -44,6 +44,20 @@ graphql = "warn"
 # 表名/列名/语句结构不判：静态 SQL 改由宿主 `sqlx::query!` 封装后，编译期校验自然覆盖。
 sql = "error"
 typing = "off"
+# G5 模块契约：import 的名字是否真在目标模块导出里 + 入口脚本的导出约定。
+# 这类错 QuickJS 只在实例化阶段才报（`Could not find export 'x' in module 'y'`）。
+contract = "error"
+
+[contract]
+# 再用运行期同一个 QuickJS 编译器把整片语料 declare 一遍（编译不执行），
+# 兜住「oxc 认、QuickJS 不认」的语法分歧。默认开。
+quickjs = true
+
+# 入口脚本必须导出的名字，键是 [corpus] 分类名（kind）。
+# 默认不设约定——公库不猜调用方的入口命名；业务侧想启用就照下面写。
+# [contract.entries]
+# route = "route"
+# func = "main"
 
 [sql]
 # 已知且认可的动态 SQL 站点，键精确到 `路径:行号`：行一动就得重新审。

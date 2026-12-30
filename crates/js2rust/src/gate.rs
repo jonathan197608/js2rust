@@ -1,4 +1,4 @@
-//! 四道门。
+//! 五道门。
 //!
 //! | 门 | 查什么 | 为什么值这个钱 |
 //! |----|--------|----------------|
@@ -6,8 +6,9 @@
 //! | G2 GraphQL | 内联串对 `schema.graphql` | 内联串共 477 处，字段名写错在运行期只表现为「返回空」 |
 //! | G3 SQL | 这条 SQL 是不是拼出来的 | SQL 在 JS 侧只能拼（`rows(sql:)` 没有参数位），拼串就是注入面；静态 SQL 由 Rust 宿主函数封装后，sqlx 的编译期校验自然覆盖 |
 //! | G4 类型债务 | JSDoc 里的 `any` 槽只许降不许升 | jsdoc2ts 已把告警压到「只剩必须改源码」，清零不现实，**只许降**是可持续的口径 |
+//! | G5 模块契约 | `import` 的名字是否真在目标模块的导出里、入口脚本是否导出 `route`/`main` | 这类错 QuickJS 只在**实例化**才报，落业务就是「冷门路由第一次被调用就 500」 |
 //!
-//! 四道门都已落地。**没有静默跳过**：G2 在没配 `[graphql].schema` 时会在报告里打
+//! 五道门都已落地。**没有静默跳过**：G2 在没配 `[graphql].schema` 时会在报告里打
 //! `[PEND]` 并说明「本轮没有校验过任何内联串」；G4 的基线文件坏掉时按不合处理，
 //! 而不是当成「还没有基线」把门关掉。
 
@@ -24,6 +25,7 @@ pub enum Gate {
     Graphql,
     Sql,
     Typing,
+    Contract,
 }
 
 impl Gate {
@@ -33,6 +35,7 @@ impl Gate {
             Gate::Graphql => "G2 GraphQL",
             Gate::Sql => "G3 SQL",
             Gate::Typing => "G4 类型债务",
+            Gate::Contract => "G5 模块契约",
         }
     }
 
@@ -43,6 +46,7 @@ impl Gate {
             Gate::Graphql => "graphql",
             Gate::Sql => "sql",
             Gate::Typing => "typing",
+            Gate::Contract => "contract",
         }
     }
 }
@@ -74,7 +78,7 @@ pub struct GateReport {
 }
 
 impl GateReport {
-    fn new(gate: Gate, level: Level) -> Self {
+    pub(crate) fn new(gate: Gate, level: Level) -> Self {
         Self {
             gate,
             level,
@@ -90,13 +94,14 @@ impl GateReport {
     }
 }
 
-/// 跑四道门。
+/// 跑五道门。
 pub fn run(config: &Config, scan: &Scan) -> Vec<GateReport> {
     vec![
         host_gate(config, scan),
         graphql_gate(config, scan),
         sql_gate(config, scan),
         typing_gate(config, scan),
+        crate::contract::gate(config, scan),
     ]
 }
 

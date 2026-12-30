@@ -24,7 +24,7 @@
 | `[output].dir` | `[bundle].out` | 从「生成 Rust 源码目录」变成「生成 `.jshb` 容器目录」 |
 | `[routes]` / `[func]` / `[lib]` 表 | `[corpus].routes/func/libs` glob | 从「逐文件登记」变成「按 glob 扫」 |
 | `[host]` 大写表 + 构造器/模板 | `[host.funcs]` 契约表 | 只留 `params / min_params / async / returns / slot / alias` |
-| — | `[gates]` | 新增：四道门档位（off/warn/error） |
+| — | `[gates]` | 新增：五道门档位（off/warn/error） |
 
 ## 3. Rhai / 全量转译运行期
 

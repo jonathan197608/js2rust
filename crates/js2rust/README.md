@@ -1,7 +1,7 @@
 # js2rust
 
 生成期工具。`build.rs` 一句话 `js2rust::build::emit()`（或 `emit_with(|o| ...)` 指定配置）
-即把四道门、清单与字节码容器接进构建；门禁不合就 `panic`，CI 编译期就能拦住。
+即把五道门、清单与字节码容器接进构建；门禁不合就 `panic`，CI 编译期就能拦住。
 
 - `build`：根目录推导、目录级 `rerun-if-changed`、构建期门禁、写前比对、
   `cargo:rustc-env` 指纹、产物自读校验。

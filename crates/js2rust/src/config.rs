@@ -5,7 +5,7 @@
 //!
 //! 1. `[corpus]` 语料在哪（glob，相对配置文件目录）；
 //! 2. `[host]` 宿主契约（谁由 Rust 提供、要几个参数、要不要 await）；
-//! 3. `[gates]` 四道门的档位（off/warn/error）；
+//! 3. `[gates]` 五道门的档位（off/warn/error）；
 //! 4. `[bundle]` 内嵌字节码容器怎么出。
 //!
 //! 未知字段一律报错（`deny_unknown_fields`）：v4 是新 schema，宁可让人改一次配置，
@@ -182,6 +182,46 @@ pub struct Gates {
     /// G4 类型债务（`any` 槽基线，只许降不许升）。
     #[serde(default = "default_warn")]
     pub typing: Level,
+    /// G5 模块契约：`import` 的名字必须真出现在目标模块的导出里、入口脚本必须导出
+    /// `route`/`main`。这类错 QuickJS 只在**实例化**阶段才报，不静态核对就只能等运行期。
+    #[serde(default = "default_error")]
+    pub contract: Level,
+}
+
+/// `[contract]`：G5 模块契约的口径。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contract {
+    /// 是否再用 **QuickJS 自己**复核一遍语法与 `import` 解析（默认开）。
+    ///
+    /// oxc 与 QuickJS 对少数语法（`class` 静态块、正则新 flag 等）判定不一致时，会出现
+    /// 「门禁绿、运行期 `SyntaxError`」。这一步用运行期同一个编译器只做 `Module::declare`
+    /// （编译不执行），几十毫秒买掉这条不一致风险。
+    #[serde(default = "default_true")]
+    pub quickjs: bool,
+    /// 入口脚本（按 `[corpus]` 分类名 `kind` 作键）必须导出的名字。
+    ///
+    /// **默认不设约定**：这是个公库，猜调用方的入口命名只会给升级的人添麻烦。
+    /// 业务侧自己的约定写进配置即可，例如
+    /// `[contract.entries]` 下写 `route = "route"`、`func = "main"`。
+    #[serde(default)]
+    pub entries: BTreeMap<String, String>,
+}
+
+impl Default for Contract {
+    fn default() -> Self {
+        Self {
+            quickjs: true,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl Contract {
+    /// 某个 `kind` 的入口脚本必须导出的名字；`None` 表示不要求（默认）。
+    pub fn required_export(&self, kind: &str) -> Option<&str> {
+        self.entries.get(kind).map(String::as_str)
+    }
 }
 
 fn default_error() -> Level {
@@ -199,6 +239,7 @@ impl Default for Gates {
             graphql: Level::Warn,
             sql: Level::Error,
             typing: Level::Warn,
+            contract: Level::Error,
         }
     }
 }
@@ -315,6 +356,8 @@ pub struct Config {
     pub bundle: Bundle,
     #[serde(default)]
     pub typing: Typing,
+    #[serde(default)]
+    pub contract: Contract,
     /// 配置文件自身位置（不参与序列化）。
     #[serde(skip)]
     base: PathBuf,

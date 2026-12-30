@@ -7,7 +7,7 @@
 //! 2. **`rerun-if-changed`**：盯住配置、`JS2RUST_CONFIG`、语料根目录（目录递归监视，
 //!    不再逐文件刷日志）、workspace 的 `Cargo.toml`/`Cargo.lock`，以及 `[graphql].schema`
 //!    与 `[typing].baseline` 这两个同样决定结论的文件；
-//! 3. **四道门在构建期跑**：error 档不合即 `panic`，构建脚本里没有比「门禁静默失效」
+//! 3. **五道门在构建期跑**：error 档不合即 `panic`，构建脚本里没有比「门禁静默失效」
 //!    更贵的处理方式；
 //! 4. **清单写前比对**：内容不变不落盘，避免 mtime 抖动引发下游无谓重编；
 //! 5. **容器落盘**：整片语料编成 `$OUT_DIR/js2rust.jshb`（编译不执行，见 `bundle` 模块）；
@@ -133,7 +133,7 @@ impl Options {
         self
     }
 
-    /// 执行：声明监视 → 扫描 → 四道门 → 渲染 → 写盘 → 注入指纹。
+    /// 执行：声明监视 → 扫描 → 五道门 → 渲染 → 写盘 → 注入指纹。
     pub fn run(&self) -> Result<Summary, String> {
         // 监视先声明：哪怕后面失败，改了源码也能触发重跑。
         println!("cargo:rerun-if-changed={}", self.config.display());

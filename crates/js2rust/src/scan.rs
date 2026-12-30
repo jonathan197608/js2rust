@@ -59,6 +59,24 @@ impl StrKind {
     }
 }
 
+/// 一条「某个名字必须存在于某个模块」的约束。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSpec {
+    /// 模块写法（裸名或相对路径），归一化前。
+    pub module: String,
+    /// 期望存在于目标模块的名字：`import {a}` 是 `a`，`import a` 是 `default`，
+    /// `export {a as b} from "m"` 是 `a`。
+    pub imported: String,
+    /// 本文件里的本地名（报错时给人看）。
+    pub local: String,
+    /// `import * as ns` / `export * from`：名字集合静态算不全，跳过名字核对。
+    pub namespace: bool,
+    /// `export { a as b } from "m"`：报错措辞不同（本地名是导出的那个名字）。
+    pub reexport: bool,
+    /// 行号（1 起）。
+    pub line: usize,
+}
+
 /// 单个文件的扫描结果。
 #[derive(Debug, Clone)]
 pub struct Unit {
@@ -76,6 +94,12 @@ pub struct Unit {
     pub strings: Vec<StrSite>,
     /// 该文件 `import` 的模块路径（裸名或相对路径，归一化前的写法）。
     pub imports: Vec<String>,
+    /// 该文件每条 `import`/再导出的**具名约束**（G5 静态核对链接用）。
+    ///
+    /// `imports` 只记「引了哪些模块」，够 G1 把导入名从宿主里摘出去；但「引进来的名字
+    /// 在那个模块里到底存不存在」要靠这份明细——那是 QuickJS 只在**实例化**阶段才会报的
+    /// 链接错（`Could not find export 'x' in module 'y'`），不静态核对就只能等运行期。
+    pub import_specs: Vec<ImportSpec>,
     /// 该文件**本地可见的绑定名**：`import` 的本地名 + 顶层 `function`/`const`/`let`/`class`。
     ///
     /// G1 用它把「本地函数/导入的助手」从「宿主函数」里摘出去——不摘的话，
@@ -194,6 +218,7 @@ pub fn scan(config: &crate::config::Config) -> Scan {
                     doc_tags: 0,
                     any_types: 0,
                     has_doc: false,
+                    import_specs: Vec::new(),
                     errors: vec![message],
                 });
             }
@@ -232,6 +257,7 @@ pub fn scan_unit(rel: &str, kind: &'static str, source: &str) -> Unit {
         calls: Vec::new(),
         strings: Vec::new(),
         imports: Vec::new(),
+        import_specs: Vec::new(),
         bindings: Vec::new(),
         exports: Vec::new(),
         star_exports: false,
@@ -277,17 +303,99 @@ pub fn scan_unit(rel: &str, kind: &'static str, source: &str) -> Unit {
     unit
 }
 
-fn collect_imports(program: &Program<'_>, _source: &str, unit: &mut Unit) {
+fn collect_imports(program: &Program<'_>, source: &str, unit: &mut Unit) {
+    use oxc_ast::ast::{ImportDeclarationSpecifier, ModuleExportName, Statement};
+
+    fn name_of(name: &ModuleExportName<'_>) -> String {
+        match name {
+            ModuleExportName::IdentifierName(id) => id.name.as_str().to_string(),
+            ModuleExportName::IdentifierReference(id) => id.name.as_str().to_string(),
+            ModuleExportName::StringLiteral(lit) => lit.value.as_str().unwrap_or_default().to_string(),
+        }
+    }
+
+    let mut specs: Vec<ImportSpec> = Vec::new();
     for statement in &program.body {
         match statement {
-            oxc_ast::ast::Statement::ImportDeclaration(decl) => {
-                if let Some(text) = decl.source.value.as_str() {
-                    unit.imports.push(text.to_string());
+            Statement::ImportDeclaration(decl) => {
+                let module = match decl.source.value.as_str() {
+                    Some(text) => text.to_string(),
+                    None => continue,
+                };
+                unit.imports.push(module.clone());
+                let line = line_of(source, decl.span.start);
+                let Some(specifiers) = &decl.specifiers else {
+                    // 纯副作用导入 `import "m"`：只要求模块能解析到。
+                    specs.push(ImportSpec {
+                        module,
+                        imported: String::new(),
+                        local: String::new(),
+                        namespace: true,
+                        reexport: false,
+                        line,
+                    });
+                    continue;
+                };
+                for specifier in specifiers {
+                    specs.push(match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(spec) => ImportSpec {
+                            module: module.clone(),
+                            imported: name_of(&spec.imported),
+                            local: spec.local.name.as_str().to_string(),
+                            namespace: false,
+                            reexport: false,
+                            line,
+                        },
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => ImportSpec {
+                            module: module.clone(),
+                            imported: "default".to_string(),
+                            local: spec.local.name.as_str().to_string(),
+                            namespace: false,
+                            reexport: false,
+                            line,
+                        },
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => ImportSpec {
+                            module: module.clone(),
+                            imported: String::new(),
+                            local: spec.local.name.as_str().to_string(),
+                            namespace: true,
+                            reexport: false,
+                            line,
+                        },
+                    });
                 }
             }
-            oxc_ast::ast::Statement::ExportAllDeclaration(decl) => {
+            // `export { a as b } from "m"`：要求 m 里真有 a，否则实例化期就报错。
+            Statement::ExportFromDeclaration(decl) => {
+                let Some(text) = decl.source.value.as_str() else {
+                    continue;
+                };
+                unit.imports.push(text.to_string());
+                let line = line_of(source, decl.span.start);
+                for specifier in &decl.specifiers {
+                    specs.push(ImportSpec {
+                        module: text.to_string(),
+                        // `export { local as exported } from "m"`：要核对的是 local 那个名字。
+                        imported: name_of(&specifier.local),
+                        local: name_of(&specifier.exported),
+                        namespace: false,
+                        reexport: true,
+                        line,
+                    });
+                }
+            }
+            // `export * from "m"`：只要求模块能解析到，名字集合静态算不全。
+            Statement::ExportAllDeclaration(decl) => {
                 if let Some(text) = decl.source.value.as_str() {
                     unit.imports.push(text.to_string());
+                    specs.push(ImportSpec {
+                        module: text.to_string(),
+                        imported: String::new(),
+                        local: String::new(),
+                        namespace: true,
+                        reexport: false,
+                        line: line_of(source, decl.span.start),
+                    });
                 }
             }
             _ => {}
@@ -295,6 +403,14 @@ fn collect_imports(program: &Program<'_>, _source: &str, unit: &mut Unit) {
     }
     unit.imports.sort();
     unit.imports.dedup();
+    specs.sort_by(|a, b| {
+        a.module
+            .cmp(&b.module)
+            .then(a.line.cmp(&b.line))
+            .then(a.imported.cmp(&b.imported))
+    });
+    specs.dedup();
+    unit.import_specs = specs;
 }
 
 fn collect_bindings(program: &Program<'_>, unit: &mut Unit) {
