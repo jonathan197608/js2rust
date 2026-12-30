@@ -209,15 +209,8 @@ impl Options {
 
         let text = manifest::text(&config, &scanned);
         let digest = crate::sha256::hex(manifest::body(&config, &scanned).as_bytes());
-        let changed = std::fs::read(&self.out).ok().as_deref() != Some(text.as_bytes());
-        if changed {
-            if let Some(parent) = self.out.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|err| format!("创建 {} 失败：{err}", parent.display()))?;
-            }
-            std::fs::write(&self.out, text.as_bytes())
-                .map_err(|err| format!("写入 {} 失败：{err}", self.out.display()))?;
-        }
+        // 三个产物全部「先 .tmp 再 rename」：构建被打断时宁可留旧产物，也不留半截文件。
+        let changed = crate::fsutil::write_if_changed(&self.out, text.as_bytes())?;
 
         if scanned.units.is_empty() {
             println!(
@@ -229,11 +222,7 @@ impl Options {
         // 宿主声明：`[host.funcs]` → `$OUT_DIR/js2rust.d.ts`（编辑器识别宿主全局用）。
         let dts_path = self.out.with_file_name(crate::dts::FILE_NAME);
         let dts_text = crate::dts::text(&config);
-        let dts_changed = std::fs::read(&dts_path).ok().as_deref() != Some(dts_text.as_bytes());
-        if dts_changed {
-            std::fs::write(&dts_path, dts_text.as_bytes())
-                .map_err(|err| format!("写入 {} 失败：{err}", dts_path.display()))?;
-        }
+        crate::fsutil::write_if_changed(&dts_path, dts_text.as_bytes())?;
 
         // 容器：与清单同一份扫描结果，避免「清单说 100 个文件、容器里 99 个」。
         let bundle_path = self.out.with_file_name(crate::bundle::FILE_NAME);
@@ -243,10 +232,7 @@ impl Options {
         // 只写静态算得全的脚本（`export *` 整条不写），空表脚本也不写。
         let exports_path = self.out.with_file_name(EXPORTS_FILE);
         let exports_text = exports_text(&scanned);
-        if std::fs::read(&exports_path).ok().as_deref() != Some(exports_text.as_bytes()) {
-            std::fs::write(&exports_path, exports_text.as_bytes())
-                .map_err(|err| format!("写入 {} 失败：{err}", exports_path.display()))?;
-        }
+        crate::fsutil::write_if_changed(&exports_path, exports_text.as_bytes())?;
 
         println!("cargo:rustc-env={SHA_ENV}={digest}");
         println!(

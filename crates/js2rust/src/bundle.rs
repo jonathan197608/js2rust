@@ -131,16 +131,7 @@ pub fn build(config: &Config, scan: &Scan) -> Result<Built, String> {
 pub fn write(config: &Config, scan: &Scan, path: &Path) -> Result<(Built, String), String> {
     let built = build(config, scan)?;
     let digest = crate::sha256::hex(&built.bytes);
-    if std::fs::read(path).ok().as_deref() != Some(built.bytes.as_slice()) {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("创建 {} 失败：{err}", parent.display()))?;
-        }
-        std::fs::write(path, &built.bytes)
-            .map_err(|err| format!("写入 {} 失败：{err}", path.display()))?;
-    }
+    crate::fsutil::write_if_changed(path, &built.bytes)?;
     Ok((built, digest))
 }
 

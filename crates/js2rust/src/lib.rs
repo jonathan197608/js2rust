@@ -15,6 +15,7 @@ pub mod bundle;
 pub mod config;
 pub mod contract;
 pub mod dts;
+mod fsutil;
 pub mod gate;
 pub mod graphql;
 pub mod manifest;
