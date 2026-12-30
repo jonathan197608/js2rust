@@ -310,6 +310,7 @@ pub fn scan_unit(rel: &str, kind: &'static str, source: &str) -> Unit {
         source,
         awaited: BTreeSet::new(),
         consumed: BTreeSet::new(),
+        plus_spans: Vec::new(),
         calls: Vec::new(),
         strings: Vec::new(),
     };
@@ -618,6 +619,9 @@ struct Collector<'a> {
     awaited: BTreeSet<u32>,
     /// 已被 `+` 拼串整体消费的字面量（span 起点），不再单独成站点。
     consumed: BTreeSet<u32>,
+    /// 已经作为「一条拼串」登记过的 `+` 表达式 span。`a + b + c` 会被访问器先看到外层、
+    /// 再看到里层；没有这张表，里层 `a + b` 若自己也像 SQL，就会为**同一条语句**再报一处。
+    plus_spans: Vec<(u32, u32)>,
     calls: Vec<CallSite>,
     strings: Vec<StrSite>,
 }
@@ -686,7 +690,13 @@ impl<'a> Visit<'a> for Collector<'a> {
     /// `"select ... " + id + " from orders"`：整条 `+` 链拍平成一段，
     /// 只要拍平后像 SQL，就记成**动态**站点（这是注入面的判据来源）。
     fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
-        if it.operator == BinaryOperator::Addition {
+        // 外层 `+` 已经代表过这条链：里层再报一次就是「一条语句算两处」，
+        // 会把 G3 的数字虚高，业务照着数字排期会以为有两处要改。
+        let already_covered = self
+            .plus_spans
+            .iter()
+            .any(|&(start, end)| it.span.start >= start && it.span.end <= end);
+        if it.operator == BinaryOperator::Addition && !already_covered {
             let mut text = String::new();
             let left_literal = flatten_plus(&it.left, &mut text);
             let right_literal = flatten_plus(&it.right, &mut text);
@@ -702,6 +712,7 @@ impl<'a> Visit<'a> for Collector<'a> {
                 collect_literal_spans(&it.left, &mut spans);
                 collect_literal_spans(&it.right, &mut spans);
                 self.consumed.extend(spans);
+                self.plus_spans.push((it.span.start, it.span.end));
             }
         }
         walk::walk_binary_expression(self, it);
@@ -955,6 +966,25 @@ export async function main(req) {
         assert!(glob_match("js/*.js", "js/async.js"));
         assert!(!glob_match("js/*.js", "js/deep/async.js"));
         assert!(glob_match("func/*.js", "func/ai_gen.js"));
+    }
+
+    #[test]
+    fn one_concatenated_statement_counts_as_one_site() {
+        // 外层 `a + b + v` 与里层 `a + b` 都像 SQL，但那是**同一条语句**：
+        // 只许登记一处，否则 G3 的「拼接 N 处」会虚高。
+        let unit = scan_unit(
+            "js/sql_chain.js",
+            "lib",
+            "export function f(v){ return \"select a from t where x=1\" + \" and y=\" + v; }\n",
+        );
+        assert!(unit.errors.is_empty(), "{:?}", unit.errors);
+        let sql: Vec<&StrSite> = unit
+            .strings
+            .iter()
+            .filter(|site| site.kind == StrKind::Sql)
+            .collect();
+        assert_eq!(sql.len(), 1, "同一条语句只算一处：{:?}", sql);
+        assert!(sql[0].dynamic, "带变量就是动态站点：{:?}", sql[0]);
     }
 
     #[test]

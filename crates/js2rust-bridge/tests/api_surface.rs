@@ -7,7 +7,9 @@
 //! 2. 所有对外错误类型都必须 `std::error::Error + Send + Sync + 'static`（能塞进
 //!    `anyhow`/`Box<dyn Error>`、能跨 `await` 存活）。
 
-use js2rust_bridge::{BundleError, CallError, ContractError, DefineError, Dynamic, InstallError, Registry};
+use js2rust_bridge::{
+    BundleError, CallError, ContractError, DefineError, Dynamic, InstallError, Registry,
+};
 
 fn assert_send_sync<T: Send + Sync + 'static>() {}
 
