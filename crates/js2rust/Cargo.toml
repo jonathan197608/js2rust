@@ -1,6 +1,6 @@
 [package]
 name = "js2rust"
-description = "生成期工具：扫描 JS 语料、跑宿主契约/SQL/类型债务门（GraphQL 门待接）、出清单与 .jshb 字节码容器。"
+description = "生成期工具：扫描 JS 语料，跑宿主契约 / 内联 GraphQL / SQL 拼串 / 类型债务四道门，出清单、.d.ts 与 .jshb 字节码容器。"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

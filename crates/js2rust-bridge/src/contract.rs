@@ -1,35 +1,10 @@
-//! 装配期契约：容器里装的脚本，与宿主声明的「我提供哪些函数」必须对得上。
+//! 装配期契约：容器里装的脚本，与宿主声明「我提供哪些函数」必须对得上。
 //!
 //! 这里只放**结构**，不放判据：`(名字, 参数个数, 是否 async)` 这三件事的判据在生成期
 //! （`js2rust::gate` 的 G1）已经对着源码核过一遍；本模块核的是另一件事——**货对不对版**：
-//! 容器里确实有这些脚本、名字不重、导出符号在。
+//! 容器里确实有这些脚本、名字不重、别名表自洽、宿主函数能注册进 `globals`。
 
 use crate::bundle::Bundle;
-
-/// 一个宿主函数：名字 + 参数个数 + 是否返回 Promise。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostFn {
-    pub name: &'static str,
-    pub params: usize,
-    pub is_async: bool,
-}
-
-/// 宿主声明的全部函数（`install!` 展开的就是它）。
-#[derive(Debug, Clone, Copy)]
-pub struct HostContract {
-    pub fns: &'static [HostFn],
-}
-
-impl HostContract {
-    pub const fn new(fns: &'static [HostFn]) -> Self {
-        Self { fns }
-    }
-
-    /// 按名字查。
-    pub fn find(&self, name: &str) -> Option<&HostFn> {
-        self.fns.iter().find(|f| f.name == name)
-    }
-}
 
 /// 装配期错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,10 +15,14 @@ pub enum ContractError {
     DuplicateEntry(String),
     /// 期望的脚本不在容器里。
     MissingEntry(String),
-    /// 宿主声明里同名函数出现两次。
-    DuplicateHost(String),
-    /// 宿主声明里有空名字。
-    EmptyHost,
+    /// 别名表里有空名字。
+    EmptyAlias,
+    /// 别名重复（同一个裸名映射到两个脚本，解析结果就取决于顺序了）。
+    DuplicateAlias(String),
+    /// 别名指向的脚本不在容器里（运行期只会得到 `MissingScript`，不如启动就报）。
+    AliasTargetMissing { alias: String, target: String },
+    /// 宿主函数注册进 `globals` 时失败（宿主自己的错误，消息已展开成文本）。
+    HostRegister(String),
 }
 
 impl std::fmt::Display for ContractError {
@@ -52,15 +31,19 @@ impl std::fmt::Display for ContractError {
             ContractError::EmptyName => write!(f, "容器里有空名字的条目"),
             ContractError::DuplicateEntry(name) => write!(f, "容器里重复的脚本名：{name}"),
             ContractError::MissingEntry(name) => write!(f, "容器里没有脚本：{name}"),
-            ContractError::DuplicateHost(name) => write!(f, "宿主声明里重复的函数：{name}"),
-            ContractError::EmptyHost => write!(f, "宿主声明里有空名字的函数"),
+            ContractError::EmptyAlias => write!(f, "容器别名表里有空名字"),
+            ContractError::DuplicateAlias(name) => write!(f, "容器别名表里重复的裸名：{name}"),
+            ContractError::AliasTargetMissing { alias, target } => {
+                write!(f, "别名 {alias} 指向的脚本不在容器里：{target}")
+            }
+            ContractError::HostRegister(text) => write!(f, "宿主函数注册失败：{text}"),
         }
     }
 }
 
 impl std::error::Error for ContractError {}
 
-/// 校验容器自身：名字非空、不重复。
+/// 校验容器自身：条目名字非空、不重复；别名非空、不重复、指向真实条目。
 pub fn check_bundle(bundle: &Bundle<'_>) -> Result<(), ContractError> {
     let mut seen = Vec::with_capacity(bundle.entries.len());
     for entry in &bundle.entries {
@@ -72,20 +55,21 @@ pub fn check_bundle(bundle: &Bundle<'_>) -> Result<(), ContractError> {
         }
         seen.push(entry.name);
     }
-    Ok(())
-}
-
-/// 校验宿主声明自身：名字非空、不重复。
-pub fn check_host(contract: &HostContract) -> Result<(), ContractError> {
-    let mut seen = Vec::with_capacity(contract.fns.len());
-    for f in contract.fns {
-        if f.name.trim().is_empty() {
-            return Err(ContractError::EmptyHost);
+    let mut aliases: Vec<&str> = Vec::with_capacity(bundle.aliases.len());
+    for (name, target) in &bundle.aliases {
+        if name.trim().is_empty() || target.trim().is_empty() {
+            return Err(ContractError::EmptyAlias);
         }
-        if seen.contains(&f.name) {
-            return Err(ContractError::DuplicateHost(f.name.to_string()));
+        if aliases.contains(name) {
+            return Err(ContractError::DuplicateAlias((*name).to_string()));
         }
-        seen.push(f.name);
+        aliases.push(name);
+        if bundle.find(target).is_none() {
+            return Err(ContractError::AliasTargetMissing {
+                alias: (*name).to_string(),
+                target: (*target).to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -128,24 +112,37 @@ mod tests {
         );
     }
 
+    /// 别名表：指向不存在脚本要拦（否则要等到 `call()` 才报 `MissingScript`）。
     #[test]
-    fn duplicate_host_is_rejected() {
-        static FNS: [HostFn; 2] = [
-            HostFn {
-                name: "gql",
-                params: 2,
-                is_async: true,
-            },
-            HostFn {
-                name: "gql",
-                params: 1,
-                is_async: true,
-            },
-        ];
-        let contract = HostContract::new(&FNS);
-        assert_eq!(
-            check_host(&contract),
-            Err(ContractError::DuplicateHost("gql".to_string()))
+    fn alias_target_must_exist() {
+        let bytes = crate::bundle::write_with_aliases(
+            &[EntryData {
+                name: "routes/demo".to_string(),
+                qbc: vec![1],
+                exports: vec!["main".to_string()],
+            }],
+            0,
+            &[("UtilPub".to_string(), "js/util".to_string())],
         );
+        let bundle = Bundle::parse(&bytes).expect("解析");
+        assert_eq!(
+            check_bundle(&bundle),
+            Err(ContractError::AliasTargetMissing {
+                alias: "UtilPub".to_string(),
+                target: "js/util".to_string(),
+            })
+        );
+
+        // 指对了就通过。
+        let bytes = crate::bundle::write_with_aliases(
+            &[EntryData {
+                name: "routes/demo".to_string(),
+                qbc: vec![1],
+                exports: vec!["main".to_string()],
+            }],
+            0,
+            &[("DemoPub".to_string(), "routes/demo".to_string())],
+        );
+        assert!(check_bundle(&Bundle::parse(&bytes).expect("解析")).is_ok());
     }
 }

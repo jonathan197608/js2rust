@@ -70,6 +70,10 @@ pub fn compile_sources_with_aliases(
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let runtime = Runtime::new().map_err(|err| format!("起 QuickJS 运行期失败：{err}"))?;
     let table: HashMap<String, String> = sources.iter().cloned().collect();
+    if table.len() != sources.len() {
+        // 同名两次 = 后一条静默覆盖前一条：容器里出现两个同名条目，运行期一定取错脚本。
+        return Err("源码表里有重复的脚本名（容器条目名必须唯一）".to_string());
+    }
     let alias_table: HashMap<String, String> = aliases.iter().cloned().collect();
     runtime.set_loader(
         SourceResolver {
@@ -145,16 +149,16 @@ impl Resolver for SourceResolver {
             resolve(base, name)
         };
         if self.sources.contains_key(&path) {
-            Ok(path)
-        } else {
-            Err(JsError::new_resolving_message(
-                base,
-                name,
-                format!(
-                    "语料里没有这个模块（规范化后为 {path}）；[corpus] glob 是否漏了它？裸名要靠 [alias] 映射"
-                ),
-            ))
+            return Ok(path);
         }
+        let hint = if self.aliases.contains_key(name) {
+            format!("[alias] {name} = {path}：语料里没有 {path}（[corpus] glob 是否漏了它？）")
+        } else {
+            format!(
+                "语料里没有这个模块（规范化后为 {path}）；[corpus] glob 是否漏了它？裸名要靠 [alias] 映射"
+            )
+        };
+        Err(JsError::new_resolving_message(base, name, hint))
     }
 }
 
@@ -187,23 +191,9 @@ fn resolve(base: &str, name: &str) -> String {
     name.to_string()
 }
 
-/// 把 `rquickjs::Error` 展开成人能读的一句话（`Exception` 要带出 JS 侧的消息）。
+/// 把 `rquickjs::Error` 展开成人能读的一句话（与运行期共用 `render` 模块）。
 fn describe(ctx: &Ctx<'_>, err: JsError) -> String {
-    match err {
-        JsError::Exception => match ctx.catch().as_exception() {
-            Some(exception) => {
-                let message: String = exception.message().unwrap_or_default();
-                let stack: String = exception.stack().unwrap_or_default();
-                if stack.is_empty() {
-                    format!("JS 异常：{message}")
-                } else {
-                    format!("JS 异常：{message}\n{stack}")
-                }
-            }
-            None => "JS 异常（无 exception 对象）".to_string(),
-        },
-        other => other.to_string(),
-    }
+    crate::render::describe(ctx, err)
 }
 
 #[cfg(test)]

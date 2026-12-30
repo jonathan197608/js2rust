@@ -38,14 +38,14 @@ pub struct Built {
 }
 
 /// 编译整片语料成容器（不落盘）。
+///
+/// 用的源码来自扫描结果（`Unit::source`），**不重新读盘**：门禁校验的文本与编进字节码的
+/// 文本必须是同一份，否则文件在两者之间被改，就会出现「按旧文本过门、按新文本出货」。
 pub fn build(config: &Config, scan: &Scan) -> Result<Built, String> {
     let root = config.corpus_root();
     let mut sources: Vec<(String, String)> = Vec::with_capacity(scan.units.len());
     for unit in &scan.units {
-        let path = root.join(&unit.rel);
-        let source = std::fs::read_to_string(&path)
-            .map_err(|err| format!("读不到 {}：{err}", path.display()))?;
-        sources.push((unit.rel.clone(), source));
+        sources.push((unit.rel.clone(), unit.source.clone()));
     }
     if sources.is_empty() {
         return Err(format!(
@@ -80,17 +80,46 @@ pub fn build(config: &Config, scan: &Scan) -> Result<Built, String> {
     }
     let qbc_bytes = compiled.iter().map(|(_, qbc)| qbc.len()).sum();
     let entry_count = compiled.len();
+    // 导出表来自扫描的静态结果（`Unit::exports`）：运行期「没有这个导出」仍以活命名空间
+    // 的真实键为准，这张表是给宏生成「一函数一方法」的包装用的——它必须在编译期就有。
+    let export_table: std::collections::HashMap<&str, &[String]> = scan
+        .units
+        .iter()
+        .map(|unit| (unit.rel.as_str(), unit.exports.as_slice()))
+        .collect();
     let entries: Vec<EntryData> = compiled
         .into_iter()
-        .map(|(name, qbc)| EntryData {
-            name,
-            qbc,
-            // 导出表留给后续静态校验用；运行期的「没有这个导出」用的是 JS 命名空间的
-            // 真实键（比静态抽取更准）。
-            exports: Vec::new(),
+        .map(|(name, qbc)| {
+            let exports = export_table
+                .get(name.as_str())
+                .map(|names| names.to_vec())
+                .unwrap_or_default();
+            EntryData { name, qbc, exports }
         })
         .collect();
     let bytes = js2rust_bridge::bundle::write_with_aliases(&entries, flags, &aliases);
+
+    // 写完立刻用运行期的读法读一遍：写/读两份代码一旦漂移，构建期当场发现，
+    // 而不是等线上 `install()` 才炸。2 MB 的摘要校验在毫秒级。
+    let parsed = js2rust_bridge::Bundle::parse(&bytes)
+        .map_err(|err| format!("刚写出的容器自己读不回来（写/读格式漂移）：{err}"))?;
+    parsed
+        .verify_digests()
+        .map_err(|err| format!("刚写出的容器摘要对不上：{err}"))?;
+    if parsed.entries.len() != entry_count {
+        return Err(format!(
+            "容器条目数对不上：写了 {entry_count} 条，读回 {} 条",
+            parsed.entries.len()
+        ));
+    }
+    let wrote_exports: usize = export_table.values().map(|names| names.len()).sum();
+    let read_exports: usize = parsed.entries.iter().map(|entry| entry.exports.len()).sum();
+    if read_exports != wrote_exports {
+        return Err(format!(
+            "容器导出表对不上：写了 {wrote_exports} 个导出名，读回 {read_exports} 个"
+        ));
+    }
+
     Ok(Built {
         entries: entry_count,
         qbc_bytes,

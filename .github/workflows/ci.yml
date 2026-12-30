@@ -37,10 +37,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: 单测
-        run: cargo test --workspace
+        run: cargo test --workspace --all-targets
 
       - name: 脱敏样例体检（examples 语料）
         run: cargo run -p cargo-js2rust -- check --config examples/js2rust.toml
+
+      - name: 清单/容器/宿主声明能出（样例）
+        run: cargo run -p cargo-js2rust -- bundle --config examples/js2rust.toml --out /tmp/examples.jshb
 
   audit:
     name: 红线复查
@@ -55,11 +58,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # 业务语料 / data.zip / znpt_graphql 一旦出现在仓库根，这条就红。
+      # 业务语料 / data.zip / znpt_graphql 一旦**进索引**，这条就红（audit 查的是 git 索引，
+      # 不是工作区：本地被忽略的语料目录不参与判定）。
       - name: js2rust-audit
         run: cargo run -p js2rust-audit
 
-      # 双保险：直接查 git 索引里有没有 .js 越界（audit 只看工作区）。
+      # 双保险：用 shell 再查一遍索引（audit 里的规则改坏了，这里还能兜住）。
       - name: 索引里没有业务语料
         run: |
           set -euo pipefail

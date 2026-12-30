@@ -1,10 +1,9 @@
-//! 一句话集成的验收：build.rs `emit()` → 宏 `bridge!()` → `install()` → `call()`。
+//! 一句话集成的验收：build.rs `emit()` → 宏 `bridge!(host = …)` → `boot()` → 生成的包装。
 
 use js2rust_consumer_smoke::{
-    JS2RUST_BUNDLE, JS2RUST_BUNDLE_SHA256, JS2RUST_ENGINE_FP, install_registry, script_names,
+    JS2RUST_BUNDLE, JS2RUST_BUNDLE_SHA256, JS2RUST_ENGINE_FP, boot, exports, script_names,
 };
-use rquickjs::function::Func;
-use rquickjs::{Context, Runtime};
+use rquickjs::Runtime;
 
 #[test]
 fn container_is_embedded_and_matches_its_reported_digest() {
@@ -27,17 +26,11 @@ fn container_is_embedded_and_matches_its_reported_digest() {
 }
 
 #[test]
-fn one_line_install_then_call_across_files() {
+fn boot_registers_hosts_then_loads_container() {
     let runtime = Runtime::new().expect("运行期");
-    let context = Context::full(&runtime).expect("上下文");
-    // 宿主自己的函数（真实项目里则是 `load` / `save` / `graphql` …）
-    context.with(|ctx| {
-        ctx.globals()
-            .set("add", Func::from(|a: i32, b: i32| -> i32 { a + b }))
-            .expect("注册宿主函数");
-    });
 
-    let registry = install_registry(&runtime).expect("装容器");
+    // `boot` 自己挂容器、建上下文、跑 `register_hosts`——宿主不用记得顺序。
+    let (registry, context) = boot(&runtime).expect("一句话启动");
 
     context.with(|ctx| {
         // main(3) = double(3 + 1) + "smoke".len = 8 + 5 = 13
@@ -46,4 +39,30 @@ fn one_line_install_then_call_across_files() {
             .expect("调 main");
         assert_eq!(out, 13);
     });
+}
+
+#[test]
+fn generated_wrapper_names_the_export_at_compile_time() {
+    let runtime = Runtime::new().expect("运行期");
+    let (registry, context) = boot(&runtime).expect("一句话启动");
+
+    // 结构名与脚本路径一一对应；方法名来自导出表，拼错在编译期就报。
+    let hello = exports::routes_hello_js::new(&registry);
+    let out: i64 = context
+        .with(|ctx| hello.r#main(&ctx, (3,)))
+        .expect("按包装调 main");
+    assert_eq!(out, 13);
+}
+
+#[test]
+fn missing_script_is_still_reported_by_name() {
+    let runtime = Runtime::new().expect("运行期");
+    let (registry, context) = boot(&runtime).expect("一句话启动");
+    let err = context
+        .with(|ctx| registry.call::<_, i64>(&ctx, "routes/nope.js", "main", ()))
+        .expect_err("脚本不存在必须报");
+    assert!(
+        matches!(&err, js2rust_bridge::CallError::MissingScript(name) if name == "routes/nope.js"),
+        "{err}"
+    );
 }

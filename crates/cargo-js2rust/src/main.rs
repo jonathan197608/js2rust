@@ -7,13 +7,14 @@
 //!
 //! | 命令 | 干什么 | 退出码 |
 //! |------|--------|--------|
-//! | `check` | 跑四道门，出结论 | error 档不合 = 1 |
-//! | `manifest` | 打印/落盘清单（CI 里 diff 用） | 0 |
-//! | `sites` | 列出内联 GraphQL / SQL 站点（迁移排查用） | 0 |
-//! | `report` | 出 Markdown 体检报告（贴 PR 用） | 0 |
-//! | `baseline` | 重写 G4 的类型债务基线 | 0 |
-//! | `bundle` | 编出 `.jshb` 字节码容器（整片语料一次编完） | 0 |
-//! | `version` | 版本 + 配置指纹 + 引擎指纹 | 0 |
+//! | `check` | 跑四道门，出结论（CI 主入口） | 通过 0 / error 档不合 1 / 配置或 IO 错 2 |
+//! | `manifest` | 打印/落盘清单（CI 里 diff 用） | 同上（清单只对「过了的门」有意义） |
+//! | `report` | 出 Markdown 体检报告（贴 PR 用） | 同上 |
+//! | `sites` | 列出内联 GraphQL / SQL 站点（迁移排查用） | 总是 0；解析失败只在 stderr 提醒 |
+//! | `baseline` | 重写 G4 的类型债务基线 | 0；配置或 IO 错 2 |
+//! | `bundle` | 编出 `.jshb` 字节码容器（整片语料一次编完） | 0；编译/配置错 2 |
+//! | `dts` | 写 `js2rust.d.ts`（宿主函数的 TS 声明） | 0；配置或 IO 错 2 |
+//! | `version` | 版本 + 配置指纹 + 引擎指纹 | 0；配置或 IO 错 2 |
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -143,6 +144,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Sites { config, kind } => {
             let config = Config::load(&config)?;
             let scanned = scan::scan(&config);
+            // 站点清单本身不判对错，但「扫了一半就列」会让人以为语料是干净的。
+            if !scanned.failures.is_empty() {
+                eprintln!(
+                    "注意：{} 个文件解析失败，下面的清单不完整（先跑 `cargo js2rust check`）",
+                    scanned.failures.len()
+                );
+                for failure in scanned.failures.iter().take(10) {
+                    eprintln!("  {failure}");
+                }
+            }
             let filter = kind.as_deref();
             let mut total = 0usize;
             for unit in &scanned.units {
@@ -169,7 +180,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Report { config } => {
             let report = check(&config)?;
             println!("{}", markdown(&report));
-            Ok(ExitCode::SUCCESS)
+            // 报告是「贴 PR 的产物」，同时也是 CI 里能读的第二入口：结论不一致就骗人了。
+            Ok(if report.passed() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
         Command::Baseline { config } => {
             let path = js2rust::write_baseline(&config)?;
@@ -204,7 +220,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let text = js2rust::dts::text(&config);
             match out {
                 Some(path) => {
-                    if let Some(parent) = path.parent() {
+                    // `--out foo.d.ts` 的 parent 是空串，`create_dir_all("")` 在 Windows 上必失败。
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
                         std::fs::create_dir_all(parent)
                             .map_err(|err| format!("创建 {} 失败：{err}", parent.display()))?;
                     }
@@ -360,7 +379,17 @@ fn markdown(report: &Report) -> String {
 }
 
 fn manifest_sha(report: &Report) -> String {
-    // 清单正文摘要：与 build.rs 注入的 `JS2RUST_MANIFEST_SHA256` 同一口径。
+    // 清单正文摘要：与 build.rs 注入的 `JS2RUST_MANIFEST_SHA256` 同一口径
+    // （`manifest::text` = 头行 + `\n` + `manifest::body`，所以"切掉第一行"就是正文）。
+    //
+    // 先确认头行是认识的格式：万一以后清单头变了，"切第一行"照样能切，
+    // 但切出来的东西可能已经不是正文了——那时摘要会和 build.rs 对不上。
+    let head = report.manifest.lines().next().unwrap_or_default();
+    assert!(
+        head.starts_with(manifest::HEAD),
+        "清单头不是 {} 格式，正文摘要口径不可信：{head}",
+        manifest::HEAD
+    );
     let body = report
         .manifest
         .split_once('\n')
@@ -368,6 +397,3 @@ fn manifest_sha(report: &Report) -> String {
         .unwrap_or("");
     js2rust::sha256::hex(body.as_bytes())
 }
-
-// 让 `manifest::HEAD` 的引用不被编译器判为未使用（文档里承诺了口径）。
-const _: &str = manifest::HEAD;

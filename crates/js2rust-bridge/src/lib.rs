@@ -14,10 +14,11 @@
 //! - [`compile`]：源码 → 字节码（**不执行**，生成期与引擎探针共用）；
 //! - [`bundle`]：`.jshb` 容器的读写与自校验（纯 Rust，无引擎依赖，可单测）；
 //! - [`engine`]：引擎指纹（探针字节码的 sha256，实测而非声明）；
-//! - [`contract`]：宿主契约的类型与「容器里每个脚本都在」的装配期检查；
-//! - [`registry`]：`install()` / `call()`（同步运行期）、`install_async()` / `call_async()`
+//! - [`contract`]：装配期检查（容器脚本/别名表自洽、宿主函数能注册）；
+//! - [`registry`]：`install()` / `install_with()`（带宿主注入）/ `call()`（同步运行期）、\n//!   `install_async()` / `call_async()`
 //!   （`AsyncRuntime` + 异步宿主函数）——把容器挂到 `rquickjs` 的模块解析/加载上；
-//! - [`sha256`]：全家唯一的摘要实现（生成期直接复用）。
+//! - [`sha256`]：全家唯一的摘要实现（生成期直接复用）；
+//! - `render`（内部）：把 JS 异常渲染成人话，生成期与运行期共用一份。
 //!
 //! 两条路**不能混搭**：只要有一个宿主函数是 `Function::new(ctx, Async(f))`，运行期就
 //! 必须是 `AsyncRuntime`，调用就必须走 `call_async`；同步 `Runtime` 上 JS 真调到这种
@@ -28,14 +29,15 @@ pub mod compile;
 pub mod contract;
 pub mod engine;
 pub mod registry;
+mod render;
 pub mod sha256;
 
 pub use bundle::{Bundle, BundleError, Entry, EntryData, FLAG_STRIP_DEBUG, FLAG_STRIP_SOURCE};
-pub use contract::{ContractError, HostContract, HostFn};
+pub use contract::ContractError;
 pub use engine::{
     ENGINE_SPEC, FINGERPRINT_FMT, canary_len, engine_fingerprint, engine_fingerprint_hex,
 };
-pub use registry::{CallError, InstallError, Registry, install, install_async};
+pub use registry::{CallError, InstallError, Registry, install, install_async, install_with};
 
 /// 本 crate 的版本（与 `js2rust` 同一条版本线，`audit` 里有相等断言）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

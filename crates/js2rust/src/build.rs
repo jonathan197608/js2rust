@@ -4,7 +4,9 @@
 //! `js2rust-predicate/xcheck-core` 的 `build::emit`，那套已经在生产里跑了一年）：
 //!
 //! 1. **根目录推导**：从 `CARGO_MANIFEST_DIR` 向上找最近的 `[workspace]`，不硬编码 `..`；
-//! 2. **`rerun-if-changed`**：盯住配置、语料根目录、每一个被扫描的脚本、workspace 的 `Cargo.toml`；
+//! 2. **`rerun-if-changed`**：盯住配置、`JS2RUST_CONFIG`、语料根目录（目录递归监视，
+//!    不再逐文件刷日志）、workspace 的 `Cargo.toml`/`Cargo.lock`，以及 `[graphql].schema`
+//!    与 `[typing].baseline` 这两个同样决定结论的文件；
 //! 3. **四道门在构建期跑**：error 档不合即 `panic`，构建脚本里没有比「门禁静默失效」
 //!    更贵的处理方式；
 //! 4. **清单写前比对**：内容不变不落盘，避免 mtime 抖动引发下游无谓重编；
@@ -29,6 +31,9 @@ pub const SHA_ENV: &str = "JS2RUST_MANIFEST_SHA256";
 
 /// 引擎指纹写进的编译期变量。
 pub const ENGINE_ENV: &str = "JS2RUST_ENGINE_FP";
+
+/// 导出表的落盘文件名（相对 `OUT_DIR`）：`bridge!` 读它在编译期生成「一函数一方法」。
+pub const EXPORTS_FILE: &str = "js2rust.exports.txt";
 
 /// 配置文件路径覆盖（不给就用 workspace 根下的 `js2rust.toml`）。
 pub const CONFIG_ENV: &str = "JS2RUST_CONFIG";
@@ -71,6 +76,8 @@ pub struct Summary {
     pub bundle_qbc_bytes: usize,
     /// 宿主声明落盘路径（`$OUT_DIR/js2rust.d.ts`）。
     pub dts_path: PathBuf,
+    /// 导出表落盘路径（`$OUT_DIR/js2rust.exports.txt`，`bridge!` 编译期读）。
+    pub exports_path: PathBuf,
 }
 
 /// 生成参数，缺省全部从 cargo 环境变量推导。
@@ -130,6 +137,7 @@ impl Options {
     pub fn run(&self) -> Result<Summary, String> {
         // 监视先声明：哪怕后面失败，改了源码也能触发重跑。
         println!("cargo:rerun-if-changed={}", self.config.display());
+        println!("cargo:rerun-if-env-changed={CONFIG_ENV}");
         let config = Config::load(&self.config)?;
         let corpus = config.corpus_root();
         if corpus.is_dir() {
@@ -147,6 +155,15 @@ impl Options {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
         }
+        // 这两个文件也决定门的结论，但不是语料：schema 改一个字段、基线被 exec 重写，
+        // 门禁都必须重跑，否则清单会拿旧结论冒充新结论。
+        if let Some(schema) = config.schema_path() {
+            println!("cargo:rerun-if-changed={}", schema.display());
+        }
+        println!(
+            "cargo:rerun-if-changed={}",
+            config.baseline_path().display()
+        );
 
         let scanned = scan::scan(&config);
         if !scanned.failures.is_empty() {
@@ -159,14 +176,8 @@ impl Options {
                 scanned.failures.len()
             ));
         }
-        // 逐文件声明监视：cargo 只盯路径的 mtime，目录里某个深层文件改动不一定能唤醒
-        // build script，漏了就会拿旧字节码跑新旧源码。
-        for unit in &scanned.units {
-            println!(
-                "cargo:rerun-if-changed={}",
-                corpus.join(&unit.rel).display()
-            );
-        }
+        // 语料根是**目录**：cargo 对目录声明会递归监视（含新增/删除文件），
+        // 再逐个文件声明就是纯噪声（真语料 433 行构建日志），所以只声明目录。
 
         let gates = gate::run(&config, &scanned);
         let mut blocked = String::new();
@@ -189,7 +200,9 @@ impl Options {
             ));
         }
         for report in &gates {
-            if let Some(note) = report.notes.first() {
+            // 每门的前两条 note 都要露出来（第一条常是计数，第二条才是「没配 schema」这类
+            // 关键说明），再多就是噪声。
+            for note in report.notes.iter().take(2) {
                 println!("cargo:warning={} {}", report.gate.label(), note);
             }
         }
@@ -226,6 +239,15 @@ impl Options {
         let bundle_path = self.out.with_file_name(crate::bundle::FILE_NAME);
         let (built, bundle_digest) = crate::bundle::write(&config, &scanned, &bundle_path)?;
 
+        // 导出表：给 `bridge!` 在编译期生成「一脚本一结构、一导出一方法」的包装。
+        // 只写静态算得全的脚本（`export *` 整条不写），空表脚本也不写。
+        let exports_path = self.out.with_file_name(EXPORTS_FILE);
+        let exports_text = exports_text(&scanned);
+        if std::fs::read(&exports_path).ok().as_deref() != Some(exports_text.as_bytes()) {
+            std::fs::write(&exports_path, exports_text.as_bytes())
+                .map_err(|err| format!("写入 {} 失败：{err}", exports_path.display()))?;
+        }
+
         println!("cargo:rustc-env={SHA_ENV}={digest}");
         println!(
             "cargo:rustc-env={ENGINE_ENV}={}",
@@ -243,8 +265,27 @@ impl Options {
             bundle_entries: built.entries,
             bundle_qbc_bytes: built.qbc_bytes,
             dts_path,
+            exports_path,
         })
     }
+}
+
+/// 导出表文本：一行一个脚本（`脚本名<TAB>导出名,导出名,……`）。
+///
+/// 只登记**静态算得全**的脚本：`export *` 的文件整条不写（宏不给它生成包装；
+/// 运行期照样能按名字调，名字写错会得到 `MissingExport` 并列出真实键）。
+pub fn exports_text(scan: &scan::Scan) -> String {
+    let mut text = String::new();
+    for unit in &scan.units {
+        if unit.star_exports || unit.exports.is_empty() {
+            continue;
+        }
+        text.push_str(&unit.rel);
+        text.push('\t');
+        text.push_str(&unit.exports.join(","));
+        text.push('\n');
+    }
+    text
 }
 
 /// 向上找最近的带 `[workspace]` 的 `Cargo.toml`；找不到就用起点。

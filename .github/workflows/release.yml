@@ -64,9 +64,11 @@ jobs:
       - name: 发布前把质量门再跑一遍
         run: |
           set -euo pipefail
+          # 与 ci.yml 同一套判据（这里多跑一遍是防「tag 打在没跑过 CI 的提交上」）
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --all-targets
+          cargo run -p cargo-js2rust -- check --config examples/js2rust.toml
           cargo run -p js2rust-audit
 
       - name: 发布（依赖顺序，等索引真就绪）

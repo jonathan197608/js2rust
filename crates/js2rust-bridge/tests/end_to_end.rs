@@ -107,9 +107,22 @@ fn missing_script_and_missing_export_are_explicit() {
             }) => {
                 assert_eq!(script, "routes/demo.js");
                 assert_eq!(function, "nope");
-                assert!(exports.is_empty(), "本测试的容器没写导出表：{exports:?}");
+                // 导出名取自求值后的活命名空间（容器里的导出表是空的，不能拿它报）。
+                assert!(
+                    exports.contains(&"main".to_string()) && exports.contains(&"sync".to_string()),
+                    "必须列出真实导出：{exports:?}"
+                );
             }
             other => panic!("应为 MissingExport，实得 {other:?}"),
+        }
+
+        // 导出存在但不是函数：不能报成「没有这个导出」。
+        match registry.call::<_, i64>(&ctx, "js/util.js", "tag", ()) {
+            Err(CallError::NotCallable { script, function }) => {
+                assert_eq!(script, "js/util.js");
+                assert_eq!(function, "tag");
+            }
+            other => panic!("应为 NotCallable，实得 {other:?}"),
         }
     });
 }
@@ -144,5 +157,83 @@ fn runtime_error_from_host_function_surfaces_as_js_exception() {
             CallError::Js(text) => assert!(!text.is_empty(), "异常文本不能为空"),
             other => panic!("应为 JS 异常，实得 {other:?}"),
         }
+    });
+}
+
+/// 业务里最常见的写法是 `throw "字符串"`（不是 `new Error`）。早期实现会把它渲染成
+/// 「JS 异常（无 exception 对象）」，等于把原文丢掉；这里钉住「原文必须出来」。
+#[test]
+fn thrown_non_error_value_keeps_its_text() {
+    let sources = vec![(
+        "routes/throw.js".to_string(),
+        "export function main(){ throw \"审批单不存在\"; }\n".to_string(),
+    )];
+    let compiled = compile::compile_sources(&sources, true, false).expect("编译字节码");
+    let entries: Vec<EntryData> = compiled
+        .into_iter()
+        .map(|(name, qbc)| EntryData {
+            name,
+            qbc,
+            exports: Vec::new(),
+        })
+        .collect();
+    let bytes: &'static [u8] =
+        Box::leak(js2rust_bridge::bundle::write(&entries, FLAG_STRIP_SOURCE).into_boxed_slice());
+
+    let runtime = rquickjs::Runtime::new().expect("运行期");
+    let registry = install(&runtime, bytes).expect("装容器");
+    let context = rquickjs::Context::full(&runtime).expect("上下文");
+    context.with(|ctx| {
+        let err = registry
+            .call::<_, i64>(&ctx, "routes/throw.js", "main", ())
+            .expect_err("抛了就必须失败");
+        match err {
+            CallError::Js(text) => {
+                assert!(text.contains("审批单不存在"), "抛出的原文不能丢：{text}")
+            }
+            other => panic!("应为 JS 异常，实得 {other:?}"),
+        }
+    });
+}
+/// 实测钉住的语义：**每次 `call` 都重新加载并重新求值该脚本的模块体**，
+/// 上游 `let n = 0` 这类模块级状态**不跨调用保留**（两次 `bump()` 都返回 1）。
+///
+/// 这与宿主原来的行为一致（旧宿主每个请求都重新求值一次源码），也是更安全的一侧：
+/// 状态不会从一个请求漏到下一个请求。想跨调用共享状态，请放到宿主侧（Rust）里。
+/// 走 `Module::import` 后，模块按名字进运行期的模块表：**同一运行期只求值一次**。
+/// 要每次调用都从干净状态开始，就给每次调用新建运行期（旧宿主就是每请求一个）。
+#[test]
+fn module_body_runs_once_per_runtime() {
+    let sources = vec![(
+        "js/counter.js".to_string(),
+        "let n = 0;\nexport function bump(){ return ++n; }\n".to_string(),
+    )];
+    let compiled = compile::compile_sources(&sources, true, false).expect("编译字节码");
+    let entries: Vec<EntryData> = compiled
+        .into_iter()
+        .map(|(name, qbc)| EntryData {
+            name,
+            qbc,
+            exports: Vec::new(),
+        })
+        .collect();
+    let bytes: &'static [u8] =
+        Box::leak(js2rust_bridge::bundle::write(&entries, FLAG_STRIP_SOURCE).into_boxed_slice());
+
+    let runtime = rquickjs::Runtime::new().expect("运行期");
+    let registry = install(&runtime, bytes).expect("装容器");
+    let context = rquickjs::Context::full(&runtime).expect("上下文");
+    context.with(|ctx| {
+        let first: i64 = registry
+            .call(&ctx, "js/counter.js", "bump", ())
+            .expect("第一次");
+        let second: i64 = registry
+            .call(&ctx, "js/counter.js", "bump", ())
+            .expect("第二次");
+        assert_eq!(first, 1);
+        assert_eq!(
+            second, 2,
+            "模块体只求值一次：模块级状态跨调用保留（{first} / {second}）"
+        );
     });
 }

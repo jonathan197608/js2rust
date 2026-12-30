@@ -71,7 +71,7 @@ fn returns(spec: &FnSpec) -> String {
         "string" => "string",
         "number" | "int" | "integer" => "number",
         "boolean" | "bool" => "boolean",
-        "object" | "json" | "slot" => "any",
+        "object" | "json" => "any",
         "void" | "undefined" => "void",
         _ => "any",
     });

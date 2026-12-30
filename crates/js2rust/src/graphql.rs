@@ -78,6 +78,8 @@ pub struct Schema {
     declared: usize,
     /// 报告里显示的类型数（= [`Self::declared`]，内置标量不算进统计）。
     pub type_count: usize,
+    /// `extend type` 的处数。本实现**不合并**扩展，用来在报告里如实交代这件事。
+    pub extensions: usize,
 }
 
 impl Schema {
@@ -114,8 +116,11 @@ impl Schema {
                 SchemaDefinition::TypeDefinition(definition) => {
                     schema.add_type(definition);
                 }
-                // `extend type` 在语料用的 SDL 里不出现；真要用到再补，先不静默当没看见。
-                SchemaDefinition::TypeExtension(_extension) => {}
+                // `extend type` 不合并（见 `extensions` 字段）：语料用的 SDL 里不出现，
+                // 真出现了要在报告里点名，别让人以为「字段凭空消失」是本库的 bug。
+                SchemaDefinition::TypeExtension(_extension) => {
+                    schema.extensions += 1;
+                }
                 SchemaDefinition::DirectiveDefinition(_) => {}
             }
         }
@@ -461,7 +466,7 @@ fn check_field(
         errors.push(format!(
             "字段 {} 不在 {parent} 上（可用：{}）",
             field.name,
-            suggest(schema, parent)
+            suggest(schema, parent, &field.name)
         ));
         return;
     };
@@ -593,14 +598,19 @@ fn check_value(
 }
 
 /// 父类型上的字段名，最多列 8 个，给报错用。
-fn suggest(schema: &Schema, parent: &str) -> String {
+///
+/// 排序按「像不像」：同首字母的排前面（`nope` 打错成 `nmae` 时先看到 `name`），
+/// 其余按字典序——报错里最该出现的是那个差一个字母的名字。
+fn suggest(schema: &Schema, parent: &str, wanted: &str) -> String {
     let Some(table) = schema.fields.get(parent) else {
         return "（该类型没有字段表）".to_string();
     };
     if table.is_empty() {
         return "（空）".to_string();
     }
+    let head = wanted.chars().next();
     let mut names: Vec<&str> = table.keys().map(String::as_str).collect();
+    names.sort_by_key(|name| (name.chars().next() != head, name.to_string()));
     names.truncate(8);
     names.join(" ")
 }
@@ -730,6 +740,25 @@ union Anything = Order | User
     fn parse_error_is_reported_not_panicked() {
         let err = validate(&schema(), "query { order(id: 1) { id }").expect_err("少右括号");
         assert!(err.contains("解析失败"), "{err}");
+    }
+
+    #[test]
+    fn extensions_are_counted_not_silently_dropped() {
+        let schema = Schema::parse("type Query { a: Int }\nextend type Query { b: Int }\n")
+            .expect("带 extend 的 SDL 仍要能解析");
+        assert_eq!(schema.extensions, 1, "extend 必须计数，好在报告里点名");
+        assert_eq!(schema.type_count, 1, "extend 不算新类型");
+    }
+
+    #[test]
+    fn suggestion_puts_similar_names_first() {
+        let errors = validate(&schema(), "query { order(id: 1) { cid } }").expect("解析通过");
+        let message = &errors[0];
+        let available = message.split("可用：").nth(1).expect("要有可用字段列表");
+        assert!(
+            available.starts_with('c'),
+            "同首字母的字段要排前面：{available}"
+        );
     }
 
     #[test]

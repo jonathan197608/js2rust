@@ -9,7 +9,7 @@ AIGC:
   ReservedCode2: '82577e1d-5b5f-49e3-8d10-1b6957f8ed3d'
 ---
 
-# js2rust — 0.20.3
+# js2rust — 0.20.x（当前 0.20.5）
 
 > **与 0.5.x 语义断裂。** 0.5.x 是「把 JS 全量翻译成 Rust」的翻译器，全部版本已 yank；
 > 0.20 起只做两件事：**编译期静态检查** + **运行期内嵌 QuickJS 字节码**。
@@ -25,7 +25,7 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 
 | 门 | 查什么 | 不查的代价 |
 |----|--------|-----------|
-| **G1 宿主契约** | 名字存在 / 参数个数 / `async` 是否 `await` | 运行期静默返回 `null`，最难查的一类 bug |
+| **G1 宿主契约** | 名字存在 / 参数个数 / `async` 是否 `await`。先摘掉**本地绑定**（`import` 的本地名、本文件顶层 `function`/`const`/`class`）与**引擎内置全局**（`parseInt`/`String`/`Number`…），只把真正没来处的名字算「未声明」 | 运行期静默返回 `null`，最难查的一类 bug |
 | **G2 GraphQL** | 内联串对 `schema.graphql`：字段在不在、必填参数有没有漏、叶子/复合的选择集对不对、枚举值对不对、变量有没有声明 | 字段写错只表现为「返回空」 |
 | **G3 SQL** | 这条 SQL 是不是拼出来的 | JS 侧执行 SQL 只有 `rows(sql)` 一条通道（无参数位），拼串就是注入面；静态 SQL 交给宿主 `sqlx::query!` 封装后由 sqlx 编译期校验 |
 | **G4 类型债务** | JSDoc 里 `any` 槽只许降不许升 | 清零不现实，但「基线 + 只许降」能长期执行 |
@@ -48,11 +48,11 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 ```toml
 # Cargo.toml
 [build-dependencies]
-js2rust = "0.20.3"
+js2rust = "0.20.5"
 
 [dependencies]
-js2rust-bridge = "0.20.3"
-js2rust-bridge-macro = "0.20.3"
+js2rust-bridge = "0.20.5"
+js2rust-bridge-macro = "0.20.5"
 ```
 
 ```rust
@@ -64,21 +64,43 @@ fn main() {
 
 ```rust
 // lib.rs
-js2rust_bridge_macro::bridge!();   // JS2RUST_BUNDLE / _SHA256 / _ENGINE_FP / JS2RUST_MANIFEST(_SHA256)
+// 一句话接线：五个常量 + boot() + 按导出表生成的 exports 模块
+js2rust_bridge_macro::bridge!(host = crate::js::register_hosts);
 
-// 运行期：装容器（校验 magic/fmt/引擎指纹）→ 按名字调用
-let registry = js2rust_bridge::install(&runtime, JS2RUST_BUNDLE)?;
+// register_hosts 是宿主自己的既有资产（load/save/graphql …，其中可能含 Async(f)）：
+pub fn register_hosts(ctx: &rquickjs::Ctx<'_>) -> Result<(), rquickjs::Error> { … }
+
+// 运行期：挂容器（校验 magic/fmt/引擎指纹/逐条摘要/别名表/导出表）→ 建上下文 → 注册宿主
+let (registry, ctx) = boot(&runtime)?;
+
+// 按名字调（名字写错在开发期就报，错误里带该脚本真实导出列表）
 let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
+
+// 或按生成的包装调：一脚本一结构、一导出一方法，名字拼错在**编译期**就报
+let hello = exports::routes_hello_js::new(&registry);
+let out: i64 = hello.r#main(&ctx, (3,))?;
 ```
+
+`boot()` 内部顺序固定：`set_loader` → 建 `Context` → 注册宿主函数（`Runtime` 一旦被 `Context`
+借住就挂不上 loader；宿主函数又必须赶在任何模块求值之前进 `globals`）。
+
+宿主函数是 `Async(f)`（真 IO 的形状）时必须换另一条路：`install_async(&async_runtime, _)`
++ `call_async(...)`，两条路不能混搭（详见 [`docs/BYTECODE.md`](docs/BYTECODE.md)）。
+
+同一运行期里，同一脚本的模块体**只求值一次**（走运行期模块表），后续调用只剩函数调用本身：
+真语料 105 KB 字节码下 0.002 ms/次，旧实现（每调 `load`+`eval`）0.349 ms/次，每次新建运行期
+10 ms/次。量尺是 `cargo run --release -p js2rust-bridge --example load_cost`。
 
 `install()` 与 `call()` 都不做类型投影：参数走 `IntoArgs`、返回走 `FromJs`，宿主函数是
 消费方自己注册的全局。错误分装配类（容器坏 / 名字不存在 / 指纹不符，启动期就该发现）
 与业务类（脚本抛错、Promise 不落地），见 [`docs/BYTECODE.md`](docs/BYTECODE.md)。
 
-`emit()` 一次办八件事：根目录推导（向上找 `[workspace]`）、逐文件 `rerun-if-changed`、
+`emit()` 一次办八件事：根目录推导（向上找 `[workspace]`）、`rerun-if-changed`（配置、
+`JS2RUST_CONFIG`、语料根**目录**——目录是递归监视的，不逐文件刷日志）、
 构建期跑四道门（error 档不合即 `panic`）、清单写前比对（内容不变不落盘）、编译字节码并打容器、
 生成宿主声明 `$OUT_DIR/js2rust.d.ts`、指纹外带（`cargo:rustc-env`：容器 sha256 + 引擎指纹）、
-成功安静（只在语料为空时 `cargo:warning`）。
+成功安静（只在语料为空时 `cargo:warning`）。容器写完会用运行期的读法自读一遍，
+写/读格式一漂移就在构建期炸，而不是等线上 `install()`。
 
 `types/js2rust.d.ts` 只声明「有哪些宿主全局、各要几个参数、是不是 Promise」，
 参数与返回值一律 `any`——`[host]` 里没有更细的类型，凭空生成 `interface` 只会给假提示。
@@ -88,9 +110,10 @@ let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
 ## 配置（`js2rust.toml` v4）
 
 见 [`examples/js2rust.toml`](examples/js2rust.toml)（全占位名，无任何业务标识）。
-七段：`[corpus]` 语料 glob、`[alias]` 裸模块名 → 语料内路径、`[host]` 宿主契约、`[gates]` 四道门档位、
-`[sql]` G3 的放行名单、`[graphql]` G2 的 SDL 与放行名单、`[bundle]` 字节码选项（`out` 只被
-`cargo js2rust bundle` 用；消费方走 `build.rs` 时容器固定落 `$OUT_DIR/js2rust.jshb`）。
+八段：`[corpus]` 语料 glob、`[alias]` 裸模块名 → 语料内路径、`[host]` 宿主契约、`[gates]` 四道门档位、
+`[sql]` G3 的放行名单、`[graphql]` G2 的 SDL 与放行名单、`[typing]` G4 的基线路径、
+`[bundle]` 字节码选项（`out` 只被 `cargo js2rust bundle` 用；消费方走 `build.rs` 时容器固定落
+`$OUT_DIR/js2rust.jshb`）。
 未知键一律报错（`deny_unknown_fields`）：写错的键静默失效比构建失败贵得多。
 
 `[alias]` 是给「语料用裸名 import」的项目准备的：`import { x } from "SyncPub"` 里的 `"SyncPub"`
@@ -114,19 +137,22 @@ G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合�
 
 - **清单**：每个文件一行，`<路径>␞<route|func|lib>␞<契约面 payload>␞<sha>␞`，
   头行带配置指纹与引擎指纹。diff 出来的是「谁多了个宿主调用 / 少了个 `await`」。
-- **容器 `.jshb`**：`magic "JSRB" | fmt | flags | engine_fp[32] | count` + 每条
-  `name / qbc / sha256 / exports`。只放 `OUT_DIR`，不入库、不跨平台共享——
-  字节码与引擎、平台都绑定，见 [`docs/BYTECODE.md`](docs/BYTECODE.md)。
+- **容器 `.jshb`**：`magic "JSRB" | fmt | flags | engine_fp[32] | alias_n + (裸名, 条目名)×n | count`
+  + 每条 `name / qbc / sha256 / exports`。只放 `OUT_DIR`，不入库、不跨平台共享——
+  字节码与引擎、平台都绑定，见 [`docs/BYTECODE.md`](docs/BYTECODE.md)。`install()` 会逐条
+  校验登记的 `sha256`：容器被写坏/被替换，启动即失败，而不是让 QuickJS 去读垃圾字节。
 
 ## 语料红线
 
-**业务语料绝不入库。** 判据是 git 索引（不是工作区）：`js2rust-audit` 与 CI 都查
-索引里的 `.js` 是否只出现在 `examples/`、`crates/*/tests/`，以及有没有 `data.zip`、
-`znpt_graphql/` 这类路径。已经进过历史提交的语料要单独清，见 [`docs/CORPUS.md`](docs/CORPUS.md)。
+**业务语料绝不入库。** 判据是 git **索引**（不是工作区），外加所有引用的**历史**：
+`js2rust-audit` 与 CI 都查索引里的 `.js` 是否只出现在 `examples/`、`crates/*/tests/`，
+有没有 `data.zip`、`znpt_graphql/` 这类路径，以及 `git log --all` 里是否出现过它们
+（历史里的语料会被 `git push --all/--mirror` 带出去，索引干净挡不住）。现状与处置记录见
+[`docs/CORPUS.md`](docs/CORPUS.md)。
 
 ## 发布
 
-只由 tag 驱动：`v0.20.3` 与 `Cargo.toml` 版本一致 → 按依赖顺序
+只由 tag 驱动：`vX.Y.Z` 与 `Cargo.toml` 版本一致 → 按依赖顺序
 `js2rust-bridge → js2rust → js2rust-bridge-macro → cargo-js2rust` 发到 crates.io
 （`.github/workflows/release.yml`）。CI 在 push/PR 上跑 fmt、clippy `-D warnings`、
 单测、脱敏样例体检与 `js2rust-audit`（`.github/workflows/ci.yml`）。
@@ -135,18 +161,15 @@ G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合�
 
 - **已落地**：G1 宿主契约、G2 GraphQL（配 `[graphql].schema` 即生效）、G3 SQL（拼串）、
   G4 类型债务基线、清单与 `.jshb` 容器格式、宿主声明 `js2rust.d.ts`、`build::emit`、
-  `cargo js2rust` 全部子命令、**运行期 `install()` / `call()`（rquickjs + 内嵌字节码，
-  跨文件 import、async 导出、实测引擎指纹）**、语料红线。
+  `cargo js2rust` 全部子命令、**运行期 `install()` / `call()` 与 `install_async()` /
+  `call_async()`（rquickjs + 内嵌字节码，跨文件 import、async 导出、实测引擎指纹）**、
+  裸名 import 的 `[alias]` 表（容器 fmt 2）、语料红线。
 - **不在本仓库范围**：把业务工程的 `js/rust.js` 换成 `js2rust-bridge`——那是消费方自己改
   一行 `build.rs` + 一行 `bridge!()`，`crates/js2rust-consumer-smoke` 就是这姿势的活文档。
 
 注：0.20.0 发布时运行期与 G2 尚未接线；`install()`/`call()` 从 0.20.1 起、G2 从 0.20.2 起、
-宿主声明从 0.20.3 起提供。
+宿主声明从 0.20.3 起、异步运行期从 0.20.4 起、`[alias]` 与容器 fmt 2 从 0.20.5 起提供。
 
 ## License
 
 MIT
-
-
-
-

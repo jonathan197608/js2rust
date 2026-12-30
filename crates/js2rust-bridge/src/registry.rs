@@ -37,6 +37,8 @@ pub enum InstallError {
     Bundle(BundleError),
     /// 容器自身条目重复/为空。
     Contract(ContractError),
+    /// 引擎侧失败（建 `Context` 之类，消息已展开成文本）。
+    Engine(String),
 }
 
 impl std::fmt::Display for InstallError {
@@ -44,6 +46,7 @@ impl std::fmt::Display for InstallError {
         match self {
             InstallError::Bundle(err) => write!(f, "{err}"),
             InstallError::Contract(err) => write!(f, "{err}"),
+            InstallError::Engine(text) => write!(f, "引擎侧失败：{text}"),
         }
     }
 }
@@ -71,8 +74,11 @@ pub enum CallError {
     MissingExport {
         script: String,
         function: String,
+        /// 该脚本**真实**的导出名（取自求值后的命名空间键）。
         exports: Vec<String>,
     },
+    /// 导出存在，但不是函数（比如导出的是常量），照 `MissingExport` 报会误诊。
+    NotCallable { script: String, function: String },
     /// JS 侧抛异常（消息已展开成文本）。
     Js(String),
     /// 模块体/导出函数停在未完成的 promise 上（`await` 了真正的异步：定时器、IO 等）。
@@ -98,10 +104,17 @@ impl std::fmt::Display for CallError {
                     exports.join(", ")
                 }
             ),
+            CallError::NotCallable { script, function } => {
+                write!(
+                    f,
+                    "{script} 的 {function} 不是函数（导出的常量不能当函数调）"
+                )
+            }
             CallError::Js(text) => write!(f, "{text}"),
             CallError::Pending(what) => write!(
                 f,
-                "{what}停在未完成的 promise 上：宿主函数必须同步返回，本 crate 只驱动 QuickJS 的 job 队列，不 poll 真异步"
+                "{what}停在未完成的 promise 上：同步 `call` 只驱动 QuickJS 的 job 队列、不 poll 真异步；\
+                 宿主函数是 `Async(f)` 时请改用 `install_async` + `call_async`"
             ),
             CallError::Bundle(err) => write!(f, "{err}"),
         }
@@ -122,10 +135,11 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 解析容器并自校验（magic/格式/引擎指纹/条目唯一）。
+    /// 解析容器并自校验（magic/格式/引擎指纹/条目唯一/别名表/逐条摘要）。
     pub fn parse(bytes: &'static [u8]) -> Result<Self, InstallError> {
         let bundle = Bundle::parse(bytes)?;
         bundle.verify_engine()?;
+        bundle.verify_digests()?;
         contract::check_bundle(&bundle)?;
         let entries = bundle
             .entries
@@ -150,7 +164,11 @@ impl Registry {
         self.aliases.len()
     }
 
-    /// 某个脚本声明的导出名。
+    /// 容器里**登记**的导出名（生成期静态抽取的结果）。
+    ///
+    /// 静态结果：`export * from "…"` 的脚本登记为空（抽不全就不瞎猜），
+    /// `export const x = …` 只登记名字不判可调。想拿**求值后**的真实导出键看
+    /// `MissingExport` 里的列表——那是命名空间的活键，比静态抽取更准。
     pub fn exports(&self, script: &str) -> Option<&[&'static str]> {
         self.bundle
             .find(script)
@@ -193,12 +211,7 @@ impl Registry {
 
     /// 只求值一个脚本（模块体跑一遍），不调导出（同步版）。
     pub fn eval(&self, ctx: &Ctx<'_>, script: &str) -> Result<(), CallError> {
-        let (_namespace, promise) = self.instantiate(ctx, script)?;
-        promise.finish::<Value>().map_err(|err| match err {
-            JsError::WouldBlock => CallError::Pending("模块体"),
-            other => js_error(ctx, other),
-        })?;
-        Ok(())
+        self.namespace(ctx, script).map(|_| ())
     }
 
     /// 只求值一个脚本，不调导出（异步版）。
@@ -213,6 +226,11 @@ impl Registry {
     /// 前提是它 `await` 的东西都能同步出结果（同步宿主函数就是这种）。
     /// 宿主函数本身是 `async`（`Func::new(ctx, Async(f))`）时别用这个，用 [`Self::call_async`]。
     ///
+    /// **同一个运行期里，同一脚本的模块体只求值一次**（走模块表缓存，实测钉在
+    /// `module_body_runs_once_per_runtime`）：模块级状态**跨调用保留**。
+    /// 想每次调用都从干净状态开始，就给每次调用新建运行期（旧宿主就是每请求一个运行期，
+    /// 那种形态下语义完全不变）。
+    ///
     /// [`Promise::finish`]: rquickjs::Promise::finish
     pub fn call<'js, A, R>(
         &self,
@@ -225,15 +243,8 @@ impl Registry {
         A: rquickjs::function::IntoArgs<'js>,
         R: FromJs<'js>,
     {
-        let (namespace, promise) = self.instantiate(ctx, script)?;
-        // 模块体里的 `await` 若都是同步出结果的宿主调用，这里一次就收敛。
-        promise.finish::<Value>().map_err(|err| match err {
-            JsError::WouldBlock => CallError::Pending("模块体"),
-            other => js_error(ctx, other),
-        })?;
-        let func: Function<'js> = namespace
-            .get(function)
-            .map_err(|_| self.missing_export(script, function))?;
+        let namespace = self.namespace(ctx, script)?;
+        let func = self.export_fn(ctx, &namespace, script, function)?;
         let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
         let value = settle(ctx, value, "导出函数")?;
         R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
@@ -264,9 +275,7 @@ impl Registry {
         R: FromJs<'js>,
     {
         let namespace = self.namespace_async(ctx, script).await?;
-        let func: Function<'js> = namespace
-            .get(function)
-            .map_err(|_| self.missing_export(script, function))?;
+        let func = self.export_fn(ctx, &namespace, script, function)?;
         let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
         let value = settle_async(value)
             .await
@@ -280,41 +289,65 @@ impl Registry {
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
-        let (namespace, promise) = self.instantiate(ctx, script)?;
-        promise
-            .into_future::<Value>()
+        if self.bundle.find(script).is_none() {
+            return Err(CallError::MissingScript(script.to_string()));
+        }
+        let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
+        let value: Value = promise
+            .into_future()
             .await
             .map_err(|err| js_error(ctx, err))?;
-        Ok(namespace)
+        into_namespace(script, value)
     }
 
-    /// 加载字节码 + 求值 + 取命名空间。命名空间在 `eval` 之后立刻可用（活绑定），
-    /// 模块体是否已经跑完由返回的 promise 表示——同步/异步两条路各自决定怎么等。
-    fn instantiate<'js>(
+    /// 加载 + 求值 + 取命名空间（**同步版**）。走 [`Module::import`]，因此模块**按名字进
+    /// 运行期的模块表**：同一个运行期里重复调用不会重复求值模块体（实测钉在
+    /// `module_body_runs_once_per_runtime`）。想每次调用都是干净状态，就用新的运行期。
+    fn namespace<'js>(
         &self,
         ctx: &Ctx<'js>,
         script: &str,
-    ) -> Result<(rquickjs::Object<'js>, rquickjs::Promise<'js>), CallError> {
-        let entry = self
-            .bundle
-            .find(script)
-            .ok_or_else(|| CallError::MissingScript(script.to_string()))?;
-        let module =
-            unsafe { Module::load(ctx.clone(), entry.qbc) }.map_err(|err| js_error(ctx, err))?;
-        let (module, promise) = module.eval().map_err(|err| js_error(ctx, err))?;
-        let namespace = module.namespace().map_err(|err| js_error(ctx, err))?;
-        Ok((namespace, promise))
+    ) -> Result<rquickjs::Object<'js>, CallError> {
+        if self.bundle.find(script).is_none() {
+            return Err(CallError::MissingScript(script.to_string()));
+        }
+        let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
+        let value: Value = promise.finish().map_err(|err| match err {
+            JsError::WouldBlock => CallError::Pending("模块体"),
+            other => js_error(ctx, other),
+        })?;
+        into_namespace(script, value)
     }
 
-    fn missing_export(&self, script: &str, function: &str) -> CallError {
-        CallError::MissingExport {
+    /// 从**求值后的命名空间**取导出函数。
+    ///
+    /// 三种情况必须分开报，混成一个「没有这个导出」就会误诊：
+    /// 键不存在 → `MissingExport`（附上真实导出名）；存在但不是函数 → `NotCallable`；
+    /// 取键本身抛错 → 按 JS 异常。
+    fn export_fn<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        namespace: &rquickjs::Object<'js>,
+        script: &str,
+        function: &str,
+    ) -> Result<Function<'js>, CallError> {
+        let value: Value<'js> = namespace.get(function).map_err(|err| js_error(ctx, err))?;
+        if value.is_function() {
+            return Ok(value
+                .into_function()
+                .expect("is_function 之后必有 function"));
+        }
+        if value.is_undefined() {
+            return Err(CallError::MissingExport {
+                script: script.to_string(),
+                function: function.to_string(),
+                exports: namespace.keys::<String>().filter_map(Result::ok).collect(),
+            });
+        }
+        Err(CallError::NotCallable {
             script: script.to_string(),
             function: function.to_string(),
-            exports: self
-                .exports(script)
-                .map(|names| names.iter().map(|name| (*name).to_string()).collect())
-                .unwrap_or_default(),
-        }
+        })
     }
 }
 
@@ -335,6 +368,56 @@ pub async fn install_async(
     Ok(registry)
 }
 
+/// 模块命名空间必须是对象（`Module::import` 解析出来的就是它）。
+fn into_namespace<'js>(
+    script: &str,
+    value: Value<'js>,
+) -> Result<rquickjs::Object<'js>, CallError> {
+    value
+        .into_object()
+        .ok_or_else(|| CallError::Js(format!("{script} 的模块命名空间不是对象")))
+}
+
+/// 一句话启动：建上下文 → 注册宿主函数 → 装容器，交回 `(Registry, Context)`。
+///
+/// 顺序是硬的，不能调换：
+///
+/// 1. **先 `set_loader` 再建 `Context`**：`Runtime::set_loader` 要独占 `Runtime`，
+///    一旦有了 `Context`（它借住 `Runtime`），再挂 loader 就是 `RefCell already borrowed`；
+/// 2. **宿主函数必须在任何模块求值之前注册**：模块体一跑就会去 `globals` 上取宿主函数，
+///    晚一步就是 `undefined`。
+///
+/// `register` 拿到的是宿主的 `Context`，宿主的既有资产照原样 `globals.set(…)`——
+/// 本 crate 不知道也不该知道宿主函数长什么样（签名/闭包/是否 `Async` 都在宿主手里）。
+///
+/// ```rust,ignore
+/// let (registry, context) = js2rust_bridge::install_with(&rt, JS2RUST_BUNDLE, |ctx| {
+///     ctx.globals().set("load", Func::from(my_load))?;
+///     Ok(())
+/// })?;
+/// ```
+pub fn install_with<F>(
+    runtime: &Runtime,
+    bytes: &'static [u8],
+    register: F,
+) -> Result<(Registry, rquickjs::Context), InstallError>
+where
+    F: FnOnce(&Ctx<'_>) -> Result<(), rquickjs::Error>,
+{
+    let registry = Registry::parse(bytes)?;
+    registry.install(runtime);
+    let context = rquickjs::Context::full(runtime)
+        .map_err(|err| InstallError::Engine(crate::render::describe_static(err)))?;
+    context.with(|ctx| {
+        // 注册失败是宿主自己的错误（签名写错、globals 不可写），按契约错误报出来。
+        register(&ctx).map_err(|err| {
+            InstallError::Contract(contract::ContractError::HostRegister(
+                crate::render::describe(&ctx, err),
+            ))
+        })
+    })?;
+    Ok((registry, context))
+}
 /// 若值是 promise，驱动 job 队列到完成；否则原样返回。
 fn settle<'js>(
     ctx: &Ctx<'js>,
@@ -360,23 +443,10 @@ async fn settle_async<'js>(value: Value<'js>) -> Result<Value<'js>, JsError> {
     promise.into_future::<Value>().await
 }
 
-/// 把 `rquickjs::Error` 展开成人能读的文本；`Exception` 要带出 JS 侧消息与堆栈。
+/// 把 `rquickjs::Error` 换成 [`CallError`]：`Exception` 的渲染与生成期共用一份
+/// （见 `render` 模块，`throw "字符串"` 的原文不会丢）。
 fn js_error(ctx: &Ctx<'_>, err: JsError) -> CallError {
-    match err {
-        JsError::Exception => match ctx.catch().as_exception() {
-            Some(exception) => {
-                let message: String = exception.message().unwrap_or_default();
-                let stack: String = exception.stack().unwrap_or_default();
-                CallError::Js(if stack.is_empty() {
-                    format!("JS 异常：{message}")
-                } else {
-                    format!("JS 异常：{message}\n{stack}")
-                })
-            }
-            None => CallError::Js("JS 异常（无 exception 对象）".to_string()),
-        },
-        other => CallError::Js(other.to_string()),
-    }
+    CallError::Js(crate::render::describe(ctx, err))
 }
 
 /// 把 `import "x"` 规范化成容器里的条目名：裸名先查别名表，相对路径按「当前模块所在目录」展开。

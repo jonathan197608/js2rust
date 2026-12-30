@@ -57,12 +57,12 @@ pub struct FnSpec {
     /// 是否返回 Promise（调用点必须 `await`，否则拿到的是 Promise 而不是结果）。
     #[serde(default, rename = "async")]
     pub is_async: bool,
-    /// 返回类型（`string` / `object` / `void` / `value`），G1 用来判「对返回值取成员」。
+    /// 返回类型（`string` / `object` / `void` / `value`）。
+    ///
+    /// 只给 `dts` 用：把宿主函数的 TS 声明写成对应类型（`Promise<T>` 之类）。
+    /// G1 不判返回值形状——那要靠 Rust 侧封装静态 SQL/类型，不是这里能判准的。
     #[serde(default)]
     pub returns: Option<String>,
-    /// 是否为「返回可写对象槽」的函数（`slot`）：读它必须 await，写它的成员不需要。
-    #[serde(default)]
-    pub slot: bool,
     /// 同义名（`alias = ["pushLog"]`），语义与本体完全一致。
     #[serde(default)]
     pub alias: Vec<String>,
@@ -173,7 +173,7 @@ pub struct Gates {
     /// G1 宿主契约。
     #[serde(default = "default_error")]
     pub host: Level,
-    /// G2 内联 GraphQL 串对 schema（M1 接 schema.graphql，当前 `[PEND]`）。
+    /// G2 内联 GraphQL 串对 schema。**没配 `schema` 就只打 `[PEND]`**（见 [`GraphqlCfg`]）。
     #[serde(default = "default_warn")]
     pub graphql: Level,
     /// G3 内联 SQL：只判一件事——这条 SQL 是不是拼出来的。
@@ -339,7 +339,35 @@ impl Config {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        config.validate()?;
         Ok(config)
+    }
+
+    /// 装配期校验：配置自身能不能自洽。
+    ///
+    /// `deny_unknown_fields` 管的是「键写错了」，这里管的是「值互相打架」——
+    /// 尤其是宿主函数别名：两个契约抢同一个名字时，`lookup()` 只能返回其中一个，
+    /// 到底哪个生效取决于 `BTreeMap` 的迭代顺序，属静默错判，必须当场报错。
+    fn validate(&self) -> Result<(), String> {
+        let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
+        for name in self.host.funcs.keys() {
+            owners.insert(name.as_str(), name.as_str());
+        }
+        for (key, spec) in &self.host.funcs {
+            for alias in &spec.alias {
+                if alias.trim().is_empty() {
+                    return Err(format!(
+                        "[host.funcs.{key}].alias 里有空名字（别名就是 JS 里裸调用的标识符，不能为空）"
+                    ));
+                }
+                if let Some(existing) = owners.insert(alias.as_str(), key.as_str()) {
+                    return Err(format!(
+                        "宿主函数名冲突：{alias} 同时属于 {existing} 与 {key}（JS 里同名调用会落到谁身上，取决于配置顺序）"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 配置文件所在目录（所有相对路径的基准）。
@@ -366,16 +394,39 @@ impl Config {
     }
 
     /// 配置指纹（G1–G4 的判据都在这份文件里，改了就得重跑）。
+    ///
+    /// 口径是**全量**：除了配置文件的绝对路径（换个目录跑不该改变结论）以外，
+    /// 每一个会影响结论的字段都折进来。只挑几个「显眼」字段做指纹，等于让清单头行
+    /// 对着另一份配置撒谎——`check=` 就是拿来证明「这份清单是哪套判据跑出来的」。
     pub fn fingerprint(&self) -> String {
         let mut text = String::new();
         text.push_str(&format!("schema={}\n", self.schema));
+
         text.push_str(&format!("corpus.root={}\n", self.corpus.root));
+        for glob in &self.corpus.routes {
+            text.push_str(&format!("corpus.routes={glob}\n"));
+        }
+        for glob in &self.corpus.func {
+            text.push_str(&format!("corpus.func={glob}\n"));
+        }
+        for glob in &self.corpus.libs {
+            text.push_str(&format!("corpus.libs={glob}\n"));
+        }
+        for prefix in &self.corpus.exclude {
+            text.push_str(&format!("corpus.exclude={prefix}\n"));
+        }
+
         for (key, spec) in &self.host.funcs {
             text.push_str(&format!(
-                "host.{}={:?}/{:?}/{}/{}/{:?}\n",
-                key, spec.params, spec.min_params, spec.is_async, spec.slot, spec.alias
+                "host.{}={:?}/{:?}/{}/{:?}/{:?}\n",
+                key, spec.params, spec.min_params, spec.is_async, spec.returns, spec.alias
             ));
         }
+        text.push_str(&format!("host.strict={}\n", self.host.strict));
+        for name in &self.host.ignore {
+            text.push_str(&format!("host.ignore={name}\n"));
+        }
+
         text.push_str(&format!(
             "gates={}/{}/{}/{}\n",
             self.gates.host.label(),
@@ -383,14 +434,28 @@ impl Config {
             self.gates.sql.label(),
             self.gates.typing.label()
         ));
+        for site in &self.sql.allow {
+            text.push_str(&format!("sql.allow={site}\n"));
+        }
         // G2 的档位一动、schema 一换，判据就变了；把路径（不是内容）折进指纹。
         if let Some(schema) = &self.graphql.schema {
             text.push_str(&format!("graphql.schema={schema}\n"));
         }
+        for site in &self.graphql.allow {
+            text.push_str(&format!("graphql.allow={site}\n"));
+        }
+        text.push_str(&format!("typing.baseline={}\n", self.typing.baseline));
+
         // 别名表决定 import 解析与容器内容，进指纹。
         for (name, path) in &self.alias {
             text.push_str(&format!("alias.{name}={path}\n"));
         }
+
+        // 容器开关决定运行期产物（改 strip_source 就等于换了字节码），进指纹。
+        text.push_str(&format!(
+            "bundle.out={}/strip_source={}/strip_debug={}\n",
+            self.bundle.out, self.bundle.strip_source, self.bundle.strip_debug
+        ));
         crate::sha256::hex(text.as_bytes())
     }
 
@@ -447,6 +512,62 @@ mod tests {
         let path = write(&dir, "schema = \"v4\"\n\n[gate]\nhost = \"warn\"\n");
         let err = Config::load(&path).expect_err("写错的键必须报错");
         assert!(err.contains("unknown field"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 两个契约抢同一个名字：谁生效取决于 BTreeMap 顺序，属静默错判，必须当场失败。
+    #[test]
+    fn alias_collision_is_fatal() {
+        let dir = std::env::temp_dir().join(format!("js2rust-cfg-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+
+        let path = write(
+            &dir,
+            "schema = \"v4\"\n\n[host.funcs.a]\nparams = 1\nalias = [\"dup\"]\n\n[host.funcs.b]\nparams = 1\nalias = [\"dup\"]\n",
+        );
+        let err = Config::load(&path).expect_err("同名别名必须失败");
+        assert!(err.contains("宿主函数名冲突"), "{err}");
+
+        // 别名撞上另一个函数的真名也一样。
+        let path = write(
+            &dir,
+            "schema = \"v4\"\n\n[host.funcs.a]\nparams = 1\nalias = [\"b\"]\n\n[host.funcs.b]\nparams = 1\n",
+        );
+        let err = Config::load(&path).expect_err("别名撞真名必须失败");
+        assert!(err.contains("宿主函数名冲突"), "{err}");
+
+        // 空别名同样失败（JS 里不可能有这种标识符）。
+        let path = write(
+            &dir,
+            "schema = \"v4\"\n\n[host.funcs.a]\nalias = [\"  \"]\n",
+        );
+        let err = Config::load(&path).expect_err("空别名必须失败");
+        assert!(err.contains("空名字"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 指纹必须覆盖「会影响结论的字段」：改了它们而指纹不变，清单头行就在撒谎。
+    #[test]
+    fn fingerprint_covers_every_verdict_field() {
+        let dir = std::env::temp_dir().join(format!("js2rust-cfg-fp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let base = write(
+            &dir,
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\nroutes = [\"routes/**/*.js\"]\n\n[host.funcs.gql]\nparams = 2\nasync = true\n",
+        );
+        let one = Config::load(&base).expect("v4").fingerprint();
+
+        for body in [
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\nroutes = [\"routes/**/*.js\"]\n\n[host.funcs.gql]\nparams = 2\nasync = true\n\n[host]\nstrict = true\n",
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\nroutes = [\"routes/*.js\"]\n\n[host.funcs.gql]\nparams = 2\nasync = true\n",
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\nroutes = [\"routes/**/*.js\"]\n\n[host.funcs.gql]\nparams = 2\nasync = true\n\n[sql]\nallow = [\"routes/a.js:1\"]\n",
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\nroutes = [\"routes/**/*.js\"]\n\n[host.funcs.gql]\nparams = 2\nasync = true\n\n[bundle]\nstrip_debug = true\n",
+            "schema = \"v4\"\n\n[corpus]\nroot = \".\"\nroutes = [\"routes/**/*.js\"]\n\n[host.funcs.gql]\nparams = 2\nasync = true\n\n[alias]\nGql = \"js/gql.js\"\n",
+        ] {
+            let other = write(&dir, body);
+            let changed = Config::load(&other).expect("v4").fingerprint();
+            assert_ne!(one, changed, "这处改动必须改变指纹：{body}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

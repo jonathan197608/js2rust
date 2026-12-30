@@ -66,10 +66,30 @@ pub struct Unit {
     pub rel: String,
     /// 文件名分类：`route` / `func` / `lib`。
     pub kind: &'static str,
+    /// 源码原文。
+    ///
+    /// 留着它是因为「门禁校验的文本」和「编进字节码的文本」必须是**同一份**：
+    /// 编译阶段再去读一次盘，文件在这几秒里被改就会得到「按 A 过门、按 B 出货」。
+    pub source: String,
     pub lines: usize,
     pub calls: Vec<CallSite>,
     pub strings: Vec<StrSite>,
+    /// 该文件 `import` 的模块路径（裸名或相对路径，归一化前的写法）。
     pub imports: Vec<String>,
+    /// 该文件**本地可见的绑定名**：`import` 的本地名 + 顶层 `function`/`const`/`let`/`class`。
+    ///
+    /// G1 用它把「本地函数/导入的助手」从「宿主函数」里摘出去——不摘的话，
+    /// 每调一次本地 helper 都会被报成「未声明宿主」，`host=error` 就永远开不起来。
+    pub bindings: Vec<String>,
+    /// 该文件**静态可见的导出名**（`export function f`、`export const f`、`export { a as b }`、
+    /// `export default` → `default`）。
+    ///
+    /// 写进容器的导出表，让运行期不必先求值就知道这个脚本有哪些入口（`bridge!` 据此生成
+    /// 一函数一方法的包装）。它是**静态**结果：`export *` 展开不进来（那种文件把
+    /// `star_exports` 置真，宏就不给它们生成包装，调用仍按活命名空间判定）。
+    pub exports: Vec<String>,
+    /// 该文件有 `export * from "…"`：导出集合静态算不全。
+    pub star_exports: bool,
     /// JSDoc 标签总数（`@param`/`@returns`/`@type`）。
     pub doc_tags: usize,
     /// JSDoc 里的 `any` 债务数（`{any}`、`{*}`、`@type {Array<any>}` 之类）。
@@ -115,30 +135,38 @@ pub fn scan(config: &crate::config::Config) -> Scan {
     let mut scan = Scan::default();
     let mut files: Vec<(PathBuf, &'static str)> = Vec::new();
 
-    for (globs, kind) in [
-        (&config.corpus.routes, "route"),
-        (&config.corpus.func, "func"),
-        (&config.corpus.libs, "lib"),
-    ] {
-        for entry in walkdir::WalkDir::new(&root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("js") {
-                continue;
-            }
-            let rel = relative(&root, path);
-            if excluded(&config.corpus.exclude, &rel) {
-                continue;
-            }
-            if globs.iter().any(|glob| glob_match(glob, &rel)) {
-                files.push((path.to_path_buf(), kind));
-            }
+    // 只走一遍树：同一文件若同时命中多组 glob，按 route > func > lib 归类
+    // （入口优先——一个 route 被当成 lib 会让 G1 的「未声明名字」统计错位）。
+    for entry in walkdir::WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("js") {
+            continue;
+        }
+        let rel = relative(&root, path);
+        if excluded(&config.corpus.exclude, &rel) {
+            continue;
+        }
+        let kind = [
+            (&config.corpus.routes, "route"),
+            (&config.corpus.func, "func"),
+            (&config.corpus.libs, "lib"),
+        ]
+        .into_iter()
+        .find_map(|(globs, kind)| {
+            globs
+                .iter()
+                .any(|glob| glob_match(glob, &rel))
+                .then_some(kind)
+        });
+        if let Some(kind) = kind {
+            files.push((path.to_path_buf(), kind));
         }
     }
 
@@ -155,10 +183,14 @@ pub fn scan(config: &crate::config::Config) -> Scan {
                 scan.units.push(Unit {
                     rel,
                     kind,
+                    source: String::new(),
                     lines: 0,
                     calls: Vec::new(),
                     strings: Vec::new(),
                     imports: Vec::new(),
+                    bindings: Vec::new(),
+                    exports: Vec::new(),
+                    star_exports: false,
                     doc_tags: 0,
                     any_types: 0,
                     has_doc: false,
@@ -195,10 +227,14 @@ pub fn scan_unit(rel: &str, kind: &'static str, source: &str) -> Unit {
     let mut unit = Unit {
         rel: rel.to_string(),
         kind,
+        source: source.to_string(),
         lines: source.lines().count(),
         calls: Vec::new(),
         strings: Vec::new(),
         imports: Vec::new(),
+        bindings: Vec::new(),
+        exports: Vec::new(),
+        star_exports: false,
         doc_tags: 0,
         any_types: 0,
         has_doc: false,
@@ -220,6 +256,8 @@ pub fn scan_unit(rel: &str, kind: &'static str, source: &str) -> Unit {
     }
 
     collect_imports(&parsed.program, source, &mut unit);
+    collect_bindings(&parsed.program, &mut unit);
+    collect_exports(&parsed.program, &mut unit);
     collect_docs(&parsed.program, source, &mut unit);
 
     let mut collector = Collector {
@@ -259,6 +297,144 @@ fn collect_imports(program: &Program<'_>, _source: &str, unit: &mut Unit) {
     unit.imports.dedup();
 }
 
+fn collect_bindings(program: &Program<'_>, unit: &mut Unit) {
+    use oxc_ast::ast::{
+        BindingPattern, Class, Declaration, ExportDefaultDeclarationKind, Function,
+        ImportDeclarationSpecifier, Statement, VariableDeclaration,
+    };
+
+    fn function_name<'a>(declaration: &Function<'a>) -> Option<&'a str> {
+        declaration.id.as_ref().map(|id| id.name.as_str())
+    }
+    fn class_name<'a>(declaration: &Class<'a>) -> Option<&'a str> {
+        declaration.id.as_ref().map(|id| id.name.as_str())
+    }
+    fn variable_names(declaration: &VariableDeclaration<'_>, out: &mut Vec<String>) {
+        for declarator in &declaration.declarations {
+            if let BindingPattern::BindingIdentifier(id) = &declarator.id {
+                out.push(id.name.as_str().to_string());
+            }
+        }
+    }
+    fn declaration_names(declaration: &Declaration<'_>, out: &mut Vec<String>) {
+        match declaration {
+            Declaration::FunctionDeclaration(decl) => {
+                out.extend(function_name(decl.as_ref()).map(str::to_string));
+            }
+            Declaration::ClassDeclaration(decl) => {
+                out.extend(class_name(decl.as_ref()).map(str::to_string));
+            }
+            Declaration::VariableDeclaration(decl) => variable_names(decl.as_ref(), out),
+            _ => {}
+        }
+    }
+
+    let mut names: Vec<String> = Vec::new();
+    for statement in &program.body {
+        match statement {
+            Statement::ImportDeclaration(decl) => {
+                if let Some(specifiers) = &decl.specifiers {
+                    for specifier in specifiers {
+                        let local = match specifier {
+                            ImportDeclarationSpecifier::ImportSpecifier(spec) => &spec.local,
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => &spec.local,
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
+                                &spec.local
+                            }
+                        };
+                        names.push(local.name.as_str().to_string());
+                    }
+                }
+            }
+            // `export const x = …` 在 0.158 里走 `ExportDeclaration`；
+            // `export { a }` / `export default f` 的那种另外算（它们不引入新名字的绑定语义
+            // 与本地调用无关，故不处理）。
+            Statement::ExportDeclaration(export) => {
+                declaration_names(&export.declaration, &mut names);
+            }
+            Statement::FunctionDeclaration(decl) => {
+                names.extend(function_name(decl.as_ref()).map(str::to_string));
+            }
+            Statement::ClassDeclaration(decl) => {
+                names.extend(class_name(decl.as_ref()).map(str::to_string));
+            }
+            Statement::VariableDeclaration(decl) => variable_names(decl, &mut names),
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(decl) => {
+                    names.extend(function_name(decl.as_ref()).map(str::to_string));
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(decl) => {
+                    names.extend(class_name(decl.as_ref()).map(str::to_string));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    names.sort();
+    names.dedup();
+    unit.bindings = names;
+}
+
+/// 收集**静态可见的导出名**，写进容器的导出表（`bridge!` 据此生成一函数一方法的包装）。
+///
+/// 三种写法分开处理：
+/// - `export function f` / `export const f = …`：直接有名字；
+/// - `export { a, b as c }` / `export default f`：取**导出侧**的名字（`as` 右边的、`default`）；
+/// - `export * from "…"`：静态算不全，只把 `star_exports` 置真（宏不给这种文件生成包装，
+///   调用仍以活命名空间的真实键为准）。
+fn collect_exports(program: &Program<'_>, unit: &mut Unit) {
+    use oxc_ast::ast::{BindingPattern, Declaration, ModuleExportName, Statement};
+
+    fn module_export_name(name: &ModuleExportName<'_>) -> String {
+        match name {
+            ModuleExportName::IdentifierName(id) => id.name.as_str().to_string(),
+            ModuleExportName::IdentifierReference(id) => id.name.as_str().to_string(),
+            // 字符串字面量导出名（`export { a as "x-y" }`）：`as_str` 对含孤立代理的
+            // 字面量返回 `None`，那种名字反正也不会被宏用，取空串跳过即可。
+            ModuleExportName::StringLiteral(lit) => {
+                lit.value.as_str().unwrap_or_default().to_string()
+            }
+        }
+    }
+
+    let mut names: Vec<String> = Vec::new();
+    for statement in &program.body {
+        match statement {
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::FunctionDeclaration(decl) => {
+                    if let Some(id) = &decl.id {
+                        names.push(id.name.as_str().to_string());
+                    }
+                }
+                // `export const f = () => …` 导出的是**绑定名**：生成期不判它是不是函数，
+                // 名字照登（运行期 `NotCallable` 兜住「导出常量当函数调」）。
+                Declaration::VariableDeclaration(decl) => {
+                    for declarator in &decl.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &declarator.id {
+                            names.push(id.name.as_str().to_string());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportNamedDeclaration(decl) => {
+                for specifier in &decl.specifiers {
+                    names.push(module_export_name(&specifier.exported));
+                }
+            }
+            // `export default` 的导出名恒为 `default`；`export default function f` 里的 `f`
+            // 只是文件内的绑定名，不是导出名，别混进来。
+            Statement::ExportDefaultDeclaration(_) => names.push("default".to_string()),
+            Statement::ExportAllDeclaration(_) => unit.star_exports = true,
+            _ => {}
+        }
+    }
+    names.sort();
+    names.dedup();
+    unit.exports = names;
+}
+
 fn collect_docs(program: &Program<'_>, source: &str, unit: &mut Unit) {
     for comment in &program.comments {
         let text = &source[comment.span.start as usize..comment.span.end as usize];
@@ -266,20 +442,29 @@ fn collect_docs(program: &Program<'_>, source: &str, unit: &mut Unit) {
             continue;
         }
         unit.has_doc = true;
-        for tag in [
-            "@param",
-            "@returns",
-            "@return",
-            "@type",
-            "@typedef",
-            "@property",
-        ] {
+        for tag in ["@param", "@type", "@typedef", "@property"] {
             unit.doc_tags += text.matches(tag).count();
         }
+        // `@returns` 里含 `@return`，两个都直接数会双计：`@return` 只认后面不跟 `s` 的。
+        unit.doc_tags += text.matches("@returns").count() + count_tag(text, "@return");
         for marker in ["{any}", "{*}", "<any>", "{Array<any>}", "{Object}"] {
             unit.any_types += text.matches(marker).count();
         }
     }
+}
+
+/// 数 `tag` 的出现次数，但**跳过后面紧跟 `s` 的那些**（`@return` vs `@returns`）。
+fn count_tag(text: &str, tag: &str) -> usize {
+    let mut count = 0;
+    let mut rest = text;
+    while let Some(index) = rest.find(tag) {
+        let after = &rest[index + tag.len()..];
+        if !after.starts_with('s') {
+            count += 1;
+        }
+        rest = after;
+    }
+    count
 }
 
 struct Collector<'a> {
@@ -451,7 +636,8 @@ fn classify(text: &str) -> Option<StrKind> {
     let sql = (lower.starts_with("select ") || lower.starts_with("with "))
         && lower.contains(" from ")
         || lower.starts_with("insert into ")
-        || lower.starts_with("update ")
+        // `update ` 太宽（`"update status ..."` 也会命中），要求同一句里有 ` set `。
+        || (lower.starts_with("update ") && lower.contains(" set "))
         || lower.starts_with("delete from ");
     if sql {
         return Some(StrKind::Sql);

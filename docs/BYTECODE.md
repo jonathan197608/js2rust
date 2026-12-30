@@ -70,20 +70,27 @@ QuickJS 在**编译阶段**就解析 `import`：`Module::declare` 遇到 `import
 
 ```text
 magic      [u8;4]  = "JSRB"
-fmt        u16     = 1
+fmt        u16     = 2（可读 fmt 1；fmt 1 没有别名表）
 flags      u16     bit0 strip_source / bit1 strip_debug
 engine_fp  [u8;32] 编译这批字节码的引擎指纹
+alias_n    u32     [alias_x] { len u32, 裸名; len u32, 条目名 }   # 按裸名排序
 count      u32
 条目 × count {
   name_len u32, name          # 相对语料根、带 .js，call() 用它
   qbc_len  u32, qbc           # QuickJS 字节码
-  sha256   [u8;32]            # 该条 qbc 的摘要
+  sha256   [u8;32]            # 该条 qbc 的摘要（运行期逐条校验）
   export_n u32, export × { len u32, bytes }   # 生成期留空，运行期取命名空间真实键
 }
 ```
 
 实现：`js2rust::bundle`（生成期写）、`js2rust_bridge::bundle`（运行期解析，纯 Rust，
-无引擎依赖，可单测）。两侧同一条 `sha256` 实现。
+无引擎依赖，可单测）。两侧同一条 `sha256` 实现。生成期写完会**用运行期的读法自读一遍**
+（解析 + 逐条摘要 + 条目数），写/读格式漂移在构建期就暴露。
+
+`install()` 的装配期自校验顺序：magic/fmt → 引擎指纹 → **逐条 `sha256`** → 条目名唯一 →
+别名表（非空/不重/指向真实条目）。每一条都是「早失败比晚失败便宜」的那种：
+容器是 `include_bytes!` 编进二进制的，坏了通常是半截写入或产物被替换，
+让 QuickJS 去读坏字节码的行为是未定义的。
 
 导出表留空是刻意的：模块命名空间在 `Module::load` 之后才可枚举，运行期拿真实键填，
 生成期不猜。猜错的导出表只会在 `call()` 时变成假阴性。
@@ -107,8 +114,40 @@ let out: i64 = registry.call(&ctx, "routes/hello.js", "main", (3,))?;
 |------|------|-----------|
 | `InstallError::Bundle` / `CallError::Bundle` | 容器坏了、指纹不符 | 启动期，装配错误 |
 | `CallError::MissingScript` / `MissingExport` | 名字写错 | 启动期/开发期，装配错误（`MissingExport` 会带上该模块真实导出列表） |
-| `CallError::Js` | 脚本执行失败 | 业务期，带 JS 侧错误文本 |
-| `CallError::Pending` | Promise 没跑完（job 队列耗尽仍是 `WouldBlock`） | 业务期，通常是宿主函数返回了不会落地的 Promise |
+| `CallError::NotCallable` | 导出在，但不是函数（导出的是常量/对象） | 开发期，装配错误 |
+| `CallError::Js` | 脚本执行失败 | 业务期，带 JS 侧错误文本（`throw "字符串"` 也保留原文） |
+| `CallError::Pending` | Promise 没跑完（job 队列耗尽仍是 `WouldBlock`） | 业务期：宿主函数是 `Async(f)` 时说明该走 `install_async` + `call_async` |
+
+### 同一运行期里，模块体只求值一次（实测）
+
+`call()` 不再 `Module::load(bytes)` + `eval`，而是 `Module::import(ctx, 脚本名)`：
+模块**按名字进运行期的模块表**，第二次调用直接命中，连解码都省了。所以模块级的
+`let n = 0` **跨调用保留**（`module_body_runs_once_per_runtime` 测试钉住：两次
+`bump()` 返回 1、2）。
+
+想让每次调用都从干净状态开始，就给每次调用**新建运行期**——旧宿主
+（`znpt_graphql/graph/run.rs`）本来就是每请求 `AsyncRuntime` + `AsyncContext` + 求值，
+那种形态下语义一点没变（只是每次要多付一遍建运行期的钱，见下表）。
+
+这条改动顺带修了一个隐性缺陷：`Module::load` 出来的模块**没有名字**，顶层脚本里
+`import "../js/util.js"` 这类相对路径缺少 base，规范化靠运气；`Module::import` 传的是
+容器里的真名，解析基准就是脚本自己。
+
+实测（`cargo run --release -p js2rust-bridge --example load_cost`，Windows / rustc 1.97.1）：
+
+| 走法 | 合成脚本 9 KB 源码（≈120 个 helper） | 真语料 `func/create_workbench531.js`（105 KB 字节码） |
+|------|--------------------------------------|------------------------------------|
+| 每次新建运行期（含 `install` + 求值） | 0.393 ms | 10.046 ms |
+| 共享运行期·第一次（加载 + 求值） | 0.071 ms | 0.671 ms |
+| 共享运行期·后续（走模块表） | 0.012 ms | 0.002 ms |
+| 旧实现（每调 `load` + `eval`） | 0.139 ms | 0.349 ms |
+
+结论：**加载/求值成本从「每调用一次」降到「每运行期一次」**，真语料规模下旧实现
+0.349 ms → 0.002 ms（约 170×）；而旧宿主「每请求一个运行期」的 10 ms 里，绝大头是
+`Runtime::new` + `install` 的固定开销，跟脚本多大几乎无关。
+
+需要跨调用共享的状态仍然建议放宿主侧（Rust 里）：模块级变量只在**同一个运行期**里
+共享，而运行期的生命周期是宿主说了算的。
 
 ## 异步运行期（`AsyncRuntime` + 异步宿主函数）
 
@@ -130,16 +169,18 @@ let out: Route = ctx
 
 1. **`install_async` 只是 `set_loader` 变成 async**，容器解析、指纹校验、`Module::load`
    全部不变——同一份 `.jshb` 同步/异步两种运行期都能装。
-2. **`call_async` = `instantiate` + `Promise::into_future`**：命名空间在 `Module::eval`
-   之后立刻可用（活绑定），所以先拿 namespace、再 await 模块体 promise，导出读到的
-   一定是最新绑定。模块体的 `await` 与导出函数的 `await` 都在同一个 future 里跑完。
+2. **`call_async` = `Module::import` + `Promise::into_future`**：import 的 promise 解析出
+   来的就是命名空间（活绑定），await 到它就能拿到最新导出。模块体的 `await` 与导出函数的
+   `await` 都在同一个 future 里跑完；同名模块在**同一运行期**只求值一次。
 3. **两条路不能混搭**：只要有一个宿主函数是 `Async(...)`，就**必须**上 `AsyncRuntime`。
    在同步 `Runtime` 上，这种函数建得出来、不报错，但 JS 真调到它时 rquickjs 内部 panic
    （`tried to use async function in non async runtime`）；这个 panic 被 FFI 边界吞掉、
-   转成 JS 异常，宿主侧只看到 `CallError::Js("JS 异常（无 exception 对象）")`——
-   别指望用 `Pending` 区分这种配置错误。
+   转成 JS 异常，宿主侧只看到 `CallError::Js("JS 异常")`（无 exception 对象、无原文）——
+   别指望用 `Pending` 区分这种配置错误。另注：错误路径**不要**再进 JS（例如用
+   `JSON.stringify` 展开抛出值），rquickjs 会把暂存的 panic 在下次进 JS 时 `resume_unwind`，
+   于是一条可读错误变成进程级 panic。
 
-同步 `call()` 仍然保留（M1 的接线默认路径）：它是给「宿主函数全是同步」的项目用的，
+同步 `call()` 仍然保留（默认路径）：它是给「宿主函数全是同步」的项目用的，
 那种项目里 `Pending` 反而是一个有用的信号（真出现了说明有宿主 Promise 没落地）。
 
 ## 别指望什么

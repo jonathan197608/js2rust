@@ -10,7 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 readme = "README.md"
 keywords = ["quickjs", "rquickjs", "bytecode", "runtime", "javascript"]
-categories = ["development-tools", "wasm"]
+categories = ["development-tools"]
 
 [lib]
 name = "js2rust_bridge"

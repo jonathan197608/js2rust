@@ -7,8 +7,9 @@
 //! | G3 SQL | 这条 SQL 是不是拼出来的 | SQL 在 JS 侧只能拼（`rows(sql:)` 没有参数位），拼串就是注入面；静态 SQL 由 Rust 宿主函数封装后，sqlx 的编译期校验自然覆盖 |
 //! | G4 类型债务 | JSDoc 里的 `any` 槽只许降不许升 | jsdoc2ts 已把告警压到「只剩必须改源码」，清零不现实，**只许降**是可持续的口径 |
 //!
-//! 本轮落地 G1 / G3 / G4；G2 的档位已在 [`crate::config::Gates`] 里留好，
-//! 实现进 M1——不会静默跳过：报告里明确打 `[PENDING]`。
+//! 四道门都已落地。**没有静默跳过**：G2 在没配 `[graphql].schema` 时会在报告里打
+//! `[PEND]` 并说明「本轮没有校验过任何内联串」；G4 的基线文件坏掉时按不合处理，
+//! 而不是当成「还没有基线」把门关掉。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -101,6 +102,54 @@ pub fn run(config: &Config, scan: &Scan) -> Vec<GateReport> {
 
 // ---------------------------------------------------------------- G1 宿主契约
 
+/// JS 内置全局（按字节序排好，供二分）。
+///
+/// 语料里 `parseInt` / `String` / `Number` 这类调用到处都有，它们由引擎自带、
+/// 不需要 `[host.funcs]` 声明。不摘掉就会被报成「未声明宿主」——真语料里
+/// 这类误判曾经占 306 个未声明名字里的一大半。
+///
+/// 只收**确实由 QuickJS 提供**的（`Buffer`、`require` 之类宿主是自己补的，不在此列，
+/// 它们该由 `[host.funcs]` 或 `[host].ignore` 交代）。
+const JS_BUILTINS: [&str; 33] = [
+    "Array",
+    "ArrayBuffer",
+    "BigInt",
+    "Boolean",
+    "Date",
+    "Error",
+    "Function",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "RangeError",
+    "ReferenceError",
+    "Reflect",
+    "RegExp",
+    "Set",
+    "String",
+    "Symbol",
+    "SyntaxError",
+    "TypeError",
+    "URL",
+    "URLSearchParams",
+    "WeakMap",
+    "WeakSet",
+    "decodeURIComponent",
+    "encodeURIComponent",
+    "isFinite",
+    "isNaN",
+    "parseFloat",
+    "parseInt",
+];
+
+fn is_js_builtin(name: &str) -> bool {
+    JS_BUILTINS.binary_search(&name).is_ok()
+}
+
 fn host_gate(config: &Config, scan: &Scan) -> GateReport {
     let mut report = GateReport::new(Gate::Host, config.gates.host);
     if config.gates.host == Level::Off {
@@ -108,11 +157,27 @@ fn host_gate(config: &Config, scan: &Scan) -> GateReport {
     }
 
     // 未声明的名字：按调用点计数，报告里只出 Top 20，全量在清单里。
+    // 先摘掉**本地绑定**（`import` 进来的、本文件顶层 `function`/`const`/`class`）：
+    // 它们不是宿主全局，报成「未声明宿主」就是纯误判，`host=error` 会因此永远开不起来。
     let mut unknown: BTreeMap<&str, (usize, &Unit, usize)> = BTreeMap::new();
     let mut declared_seen = 0usize;
+    let mut local_calls = 0usize;
+    let mut builtin_calls = 0usize;
 
     for (unit, call) in scan.calls() {
         if config.host.ignored(&call.name) {
+            continue;
+        }
+        if unit
+            .bindings
+            .binary_search_by(|bind| bind.as_str().cmp(call.name.as_str()))
+            .is_ok()
+        {
+            local_calls += 1;
+            continue;
+        }
+        if is_js_builtin(&call.name) {
+            builtin_calls += 1;
             continue;
         }
         match config.host.lookup(&call.name) {
@@ -146,8 +211,11 @@ fn host_gate(config: &Config, scan: &Scan) -> GateReport {
     }
 
     report.notes.push(format!(
-        "声明宿主调用 {} 处；未声明名字 {} 个（共 {} 处）",
+        "声明宿主调用 {} 处；本地/导入的调用 {} 处、引擎内置调用 {} 处（都不计未声明）；\
+         未声明名字 {} 个（共 {} 处）",
         declared_seen,
+        local_calls,
+        builtin_calls,
         unknown.len(),
         unknown.values().map(|(n, _, _)| n).sum::<usize>()
     ));
@@ -296,6 +364,13 @@ fn graphql_gate(config: &Config, scan: &Scan) -> GateReport {
         static_sites + dynamic_sites,
         schema.type_count
     ));
+    if schema.extensions > 0 {
+        report.notes.push(format!(
+            "schema 里有 {} 处 `extend type`：本实现不合并扩展，靠扩展加出来的字段会被判成 \
+             「不在类型上」。请把扩展并进原类型定义，或把该站点加进 [graphql].allow",
+            schema.extensions
+        ));
+    }
 
     report.findings.sort_by(|a, b| {
         a.path
@@ -435,13 +510,28 @@ fn typing_gate(config: &Config, scan: &Scan) -> GateReport {
         Ok(text) => match serde_json::from_str::<Baseline>(&text) {
             Ok(baseline) => Some(baseline),
             Err(err) => {
-                report
-                    .notes
-                    .push(format!("基线 {} 读不懂：{err}", path.display()));
-                None
+                // 基线存在但读不懂 ≠ 没有基线：静默降级等于把这门关掉了。
+                report.findings.push(Finding {
+                    path: path.display().to_string(),
+                    line: 0,
+                    message: format!(
+                        "基线读不懂（{err}）；先修好它或删掉重跑 `cargo js2rust baseline`"
+                    ),
+                });
+                return report;
             }
         },
-        Err(_) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            report.findings.push(Finding {
+                path: path.display().to_string(),
+                line: 0,
+                message: format!(
+                    "基线读不到（{err}）；先修好它或删掉重跑 `cargo js2rust baseline`"
+                ),
+            });
+            return report;
+        }
     };
 
     let Some(baseline) = baseline else {
@@ -561,6 +651,63 @@ mod tests {
         assert!(text.contains("实际传 3 个"), "{text}");
         assert!(text.contains("没有 await"), "{text}");
         assert!(!host.passed());
+    }
+
+    #[test]
+    fn builtin_list_is_byte_sorted() {
+        // `binary_search` 的唯一前提：表按**字节序**排好（大写在前、小写在后）。
+        let mut sorted = JS_BUILTINS;
+        sorted.sort();
+        assert_eq!(JS_BUILTINS, sorted, "JS_BUILTINS 必须按字节序排");
+        assert!(is_js_builtin("parseInt"));
+        assert!(is_js_builtin("String"));
+        assert!(!is_js_builtin("gql"));
+    }
+
+    #[test]
+    fn builtins_are_not_reported_as_undeclared_hosts() {
+        let scan = scanned(
+            "export function main(req) { const n = parseInt(req) + Number(1); return String(n); }\n",
+        );
+        let reports = run(&config("builtin", true, true), &scan);
+        let host = &reports[0];
+        assert!(
+            host.findings.is_empty(),
+            "内置全局不是未声明宿主：{:?}",
+            host.findings
+        );
+        assert!(
+            host.notes.join(" ").contains("引擎内置"),
+            "{:?}",
+            host.notes
+        );
+    }
+
+    #[test]
+    fn local_bindings_are_not_reported_as_undeclared_hosts() {
+        // 导入的 `double`、本文件声明的 `helper`、`export const calc`，都不是宿主函数。
+        // 只有真正没来处的 `debug` 才算「未声明」。
+        let scan = scanned(
+            "import { double } from \"../js/util.js\";\n\
+             function helper(n) { return n + 1; }\n\
+             export const calc = (n) => helper(double(n));\n\
+             export function main(req) { debug(req); return calc(1); }\n",
+        );
+        let config = config("local", true, true);
+        let reports = run(&config, &scan);
+        let host = &reports[0];
+        let text = host
+            .findings
+            .iter()
+            .map(|f| f.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(text.contains("debug"), "真未声明的要报：{text}");
+        assert!(!text.contains("double"), "导入的本地名不许报：{text}");
+        assert!(!text.contains("helper"), "本文件函数不许报：{text}");
+        assert!(!text.contains("calc"), "本文件 const 不许报：{text}");
+        let note = host.notes.join(" | ");
+        assert!(note.contains("本地/导入的调用"), "{note}");
     }
 
     #[test]

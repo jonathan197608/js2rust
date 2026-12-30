@@ -2,7 +2,7 @@
 //!
 //! 两个使用面共用同一份实现（不允许出现第二份，否则 CI 与 build.rs 会给出两种结论）：
 //!
-//! - **命令行**：`cargo js2rust check|manifest|sites|report|baseline|bundle|version`；
+//! - **命令行**：`cargo js2rust check|manifest|sites|report|baseline|bundle|dts|version`；
 //! - **build.rs**：`js2rust::build::emit();` 一句话把门禁、清单与 `.jshb` 容器接进消费方的构建。
 //!
 //! 这个 crate **不执行任何 JS**：0.5.x 时代那条「把 JS 翻译成 Rust」的路线已废弃

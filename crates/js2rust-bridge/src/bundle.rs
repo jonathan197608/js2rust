@@ -78,6 +78,8 @@ pub enum BundleError {
     Format(u16),
     /// 引擎指纹不符：字节码不是这台引擎编的。
     EngineMismatch { expected: [u8; 32], found: [u8; 32] },
+    /// 某条字节码的摘要与其登记值不符（容器被截断/写坏/手工改过）。
+    DigestMismatch { name: String },
     /// 名字/导出名不是 UTF-8。
     Utf8(&'static str),
     /// 尾部还有多余字节（多半是写坏了）。
@@ -101,6 +103,12 @@ impl std::fmt::Display for BundleError {
                 crate::sha256::hex(expected),
                 crate::sha256::hex(found)
             ),
+            BundleError::DigestMismatch { name } => {
+                write!(
+                    f,
+                    "{name} 的字节码摘要与容器登记值不符（容器被写坏或被改过）"
+                )
+            }
             BundleError::Utf8(what) => write!(f, "{what} 不是 UTF-8"),
             BundleError::Trailing(n) => write!(f, "容器尾部多出 {n} 字节"),
         }
@@ -134,6 +142,22 @@ impl<'a> Bundle<'a> {
                 found: self.engine_fp,
             })
         }
+    }
+
+    /// 校验每条字节码的摘要（生成期写进容器的 `sha256` 字段）。
+    ///
+    /// 容器是被 `include_bytes!` 编进二进制的，正常情况下不会坏；但一旦坏了
+    /// （半截写入、产物被手工替换、跨版本混用），QuickJS 读字节码的行为是**未定义**的，
+    /// 与其等它读出垃圾值，不如启动时用一次 sha256 把它挡住。
+    pub fn verify_digests(&self) -> Result<(), BundleError> {
+        for entry in &self.entries {
+            if sha256::digest(entry.qbc) != entry.sha256 {
+                return Err(BundleError::DigestMismatch {
+                    name: entry.name.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// 解析容器字节。
@@ -316,6 +340,23 @@ mod tests {
         );
         assert_eq!(bundle.find("func/other").expect("条目").exports.len(), 0);
         assert!(bundle.verify_engine().is_ok());
+        assert!(bundle.verify_digests().is_ok());
+    }
+
+    /// 容器里登记的摘要必须真的被校验：改一个字节就要拦。
+    #[test]
+    fn corrupted_bytecode_is_caught_by_digest() {
+        let mut bytes = write(&sample(), FLAG_STRIP_SOURCE);
+        // 头 44 = magic4 + fmt2 + flags2 + fp32 + alias_n4；之后 count u32 = 4；
+        // 第 1 条：名字长度 4 + "routes/demo"(11) + qbc 长度 4 = 19 → qbc 从 44+4+19 = 67 起。
+        bytes[68] ^= 0xFF; // 只动 qbc 里的字节，不动后面登记的摘要
+        let bundle = Bundle::parse(&bytes).expect("结构仍然完整");
+        assert_eq!(
+            bundle.verify_digests(),
+            Err(BundleError::DigestMismatch {
+                name: "routes/demo".to_string()
+            })
+        );
     }
 
     #[test]

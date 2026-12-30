@@ -13,15 +13,27 @@
    | 索引里不许有 `data.zip` / `znpt_graphql/` / `corpus/` | 同上 |
    | 工作区出现的语料不得被 `git add` | CI 直接 `git ls-files` 复查 |
 
-## 现状（2026-12-29 处置）
+## 现状（2026-12-30）
 
-- `znpt_graphql/` 已从索引移除（`git rm -r --cached`），磁盘文件保留；`.gitignore` 已加
-  `/znpt_graphql/`、`/data/`、`/data.zip`、`/corpus/`。
-- **历史提交里仍有语料**：`znpt_graphql/data.zip`（795,720 字节，432 个条目，
-  其中 429 个 `.js`）已经推送到 `origin/master`。从当前树里删掉**不会**把它从历史里删掉，
-  克隆者仍能取到那份 blob。要不要清历史由仓库所有者决定，清完必须 force-push。
+- 远端仓库已**删除重建为空库**，本地 `main` 只有重建后的 10 个提交，历史里没有语料。
+- 本地曾残留一条旧仓库的远程跟踪引用 `origin/master`（`fc39ba35`，686 个提交，
+  带 `znpt_graphql/data.zip` 与整个 `data/**` 语料树）。**索引是干净的，但这比索引更危险**：
+  一句 `git push --all` / `git push --mirror` 就会把它连同语料推回远端。已处置：
 
-## 清历史（需要 force-push，由仓库所有者手动执行）
+  ```bash
+  git update-ref -d refs/remotes/origin/master            # 删掉陈旧引用
+  git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  git reflog expire --expire=now --all && git gc --prune=now   # 让语料 blob 真的从磁盘消失
+  ```
+
+  处置后 `git count-objects -vH` 为 **280 KiB / 227 个对象**（此前是几百 MB 级）。
+- `cargo run -p js2rust-audit` 现在查两件事：**索引**里不许有语料（`.js` 只许 `examples/`
+  与 `crates/*/tests/`，总量 ≤ 512 KB），以及**所有引用的历史**里不许出现
+  `data.zip` / `znpt_graphql/` / `corpus/`。CI 里另用 shell 直接复查一遍索引。
+- `.gitignore` 覆盖 `/znpt_graphql/`、`/data/`、`/data.zip`、`/corpus/`、`/corpus-private/`、
+  `/.temp/`；audit 会检查这几行还在（删掉等于把门拆了）。
+
+## 万一历史里又出现语料（需要 force-push，由仓库所有者手动执行）
 
 ```bash
 # 1. 装工具（一次性）
@@ -40,7 +52,7 @@ git filter-repo --force \
 git log --all --pretty=format: --name-only | sort -u | grep -E '\.js$|data\.zip' || echo "干净"
 
 # 5. force-push（所有协作者都要重新克隆）
-git remote add origin https://github.com/jonathan197608/js2rust.git
+git remote add origin git@github.com:jonathan197608/js2rust.git   # SSH，不用 HTTPS
 git push --force --all && git push --force --tags
 ```
 
