@@ -158,3 +158,54 @@ fn call_async_self_heals_through_the_blocking_pool() {
             );
         });
 }
+
+/// `block_on` 里到底能不能 `spawn_blocking`？四种驱动方式逐个钉住。
+///
+/// 前三种可用，第四种（`futures::executor::block_on` 且没有 tokio 运行期）会让
+/// `tokio::task::spawn_blocking` 直接 panic —— 所以库内**先问 `Handle::try_current()`**，
+/// 没有运行期就在当前线程编，语义不变。
+#[test]
+fn block_on_without_tokio_runtime_does_not_panic() {
+    let source = "export function ping(){ return 1; }\n";
+
+    // 1) futures::executor::block_on，完全没有 tokio 运行期（本测试关键路径）
+    let dynamic = Dynamic::new();
+    let registry = setup(dynamic.clone());
+    let fresh = futures::executor::block_on(async {
+        dynamic
+            .define_async(&registry, "dyn/noruntime.js", source)
+            .await
+    })
+    .expect("没有 tokio 运行期也要能登记（退回当前线程编译）");
+    assert!(fresh);
+
+    // 2) futures::executor::block_on + Handle::enter（运行期活在别处）
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio 运行期");
+    let dynamic2 = Dynamic::new();
+    let registry2 = setup(dynamic2.clone());
+    let handle = runtime.handle().clone();
+    let ok = futures::executor::block_on(async {
+        let _guard = handle.enter();
+        dynamic2
+            .define_async(&registry2, "dyn/entered.js", source)
+            .await
+    });
+    assert!(ok.expect("Handle::enter 下应走阻塞池"));
+
+    // 3) tokio 多线程 runtime 的 block_on
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("多线程运行期");
+    let dynamic3 = Dynamic::new();
+    let registry3 = setup(dynamic3.clone());
+    let ok = runtime.block_on(async {
+        dynamic3
+            .define_async(&registry3, "dyn/multi.js", source)
+            .await
+    });
+    assert!(ok.expect("多线程 runtime 下应走阻塞池"));
+}

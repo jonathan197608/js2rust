@@ -290,15 +290,12 @@ impl Dynamic {
         if !self.precheck(registry, name, source)? {
             return Ok(false);
         }
-        let snapshot = registry.compile_snapshot();
-        let name_owned = name.to_string();
-        let source_owned = source.to_string();
-        let bytecode =
-            tokio::task::spawn_blocking(move || snapshot.compile(&name_owned, &source_owned))
-                .await
-                .map_err(|err| {
-                    DefineError::Compile(format!("{name} 编译任务没跑完（阻塞线程池异常）：{err}"))
-                })??;
+        let bytecode = compile_off_thread(
+            registry.compile_snapshot(),
+            name.to_string(),
+            source.to_string(),
+        )
+        .await?;
         self.insert(name, bytecode)
     }
 
@@ -377,6 +374,40 @@ impl Dynamic {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
         self.inner.write().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+/// 把一次「编译动态脚本」挪到阻塞线程池；**没有 tokio 运行期时退回当前线程**。
+///
+/// 为什么要有这条路：`spawn_blocking` 必须有 tokio 运行期，否则直接 panic
+/// （`there is no reactor running, must be called from the context of a Tokio 1.x runtime`，
+/// 实测见 `tests/async_define.rs` 的 `block_on_without_tokio_runtime`）。而调用方完全可能用
+/// `futures::executor::block_on` 驱动（测试、非 tokio 宿主），那是正当用法，不该因为本库的
+/// 内部实现而炸。
+///
+/// 实测四种驱动方式（`block_on` 里能不能 `spawn_blocking`）：
+///
+/// | 驱动方式 | `spawn_blocking` |
+/// | --- | --- |
+/// | `tokio::runtime::Runtime::block_on`（多线程） | 可用 |
+/// | `tokio::runtime::Runtime::block_on`（current_thread，只开 `rt`、不 `enable_*`） | 可用（运行期自带阻塞池） |
+/// | `futures::executor::block_on` + `Handle::enter()` | 可用 |
+/// | `futures::executor::block_on`（无 tokio 运行期） | **panic** → 这里退回当前线程编译 |
+#[cfg(feature = "tokio")]
+async fn compile_off_thread(
+    snapshot: crate::registry::CompileSnapshot,
+    name: String,
+    source: String,
+) -> Result<Vec<u8>, DefineError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle
+            .spawn_blocking(move || snapshot.compile(&name, &source))
+            .await
+            .map_err(|err| {
+                DefineError::Compile(format!("编译任务没跑完（阻塞线程池异常）：{err}"))
+            })?,
+        // 没有运行期可挪：就在当前线程编（语义不变，只是这一下会阻塞当前线程）。
+        Err(_) => snapshot.compile(&name, &source),
     }
 }
 

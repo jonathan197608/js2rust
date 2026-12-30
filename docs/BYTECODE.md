@@ -308,11 +308,27 @@ let out: i64 = ctx.async_with(async |ctx| registry.call_async(&ctx, "dyn/a.js", 
 | 入口 | 适用 | 编译在哪 |
 | --- | --- | --- |
 | `define` / `refill` / `define_hashed` | 同步上下文 | 当前线程（本来就该阻塞） |
-| `define_async` / `refill_async` / `define_hashed_async` | `async` 上下文 | `spawn_blocking` 的线程 |
+| `define_async` / `refill_async` / `define_hashed_async` | `async` 上下文 | `spawn_blocking` 的线程（没有 tokio 运行期时退回当前线程） |
 | `call_async` 内部的补编 | 同上 | 同上 |
 
-需要一个 tokio 运行期（`spawn_blocking` 属于 tokio 的阻塞池）。这是 `js2rust-bridge` 的默认
-feature `tokio`；不要 tokio 的宿主可以 `default-features = false`，那几条异步入口就不存在
+### `block_on` 里能不能 `spawn_blocking`
+
+异步入口先用 `Handle::try_current()` 问一句「有没有 tokio 运行期」：有就把编译交给阻塞池，
+**没有就在当前线程编**（语义不变，只是这一下阻塞当前线程）。四种驱动方式实测：
+
+| 驱动方式 | `spawn_blocking` | 库内行为 |
+| --- | --- | --- |
+| `tokio::runtime::Runtime::block_on`（多线程） | 可用 | 阻塞池 |
+| `Runtime::block_on`（current_thread，只开 `rt`、不 `enable_*`） | 可用（运行期自带阻塞池） | 阻塞池 |
+| `futures::executor::block_on` + `Handle::enter()` | 可用 | 阻塞池 |
+| `futures::executor::block_on`（**没有** tokio 运行期） | **panic**（`there is no reactor running…`） | 退回当前线程 |
+
+最后一行就是要有兜底的全部理由：`futures::executor::block_on` 是个正当的驱动方式（测试、
+非 tokio 宿主），不该因为库内部的线程调度选择而炸。回归钉在
+`tests/async_define.rs::block_on_without_tokio_runtime_does_not_panic`。
+
+`spawn_blocking` 属于 tokio 的阻塞池，所以这条优化挂在 `js2rust-bridge` 的默认 feature
+`tokio` 上。不要 tokio 的宿主可以 `default-features = false`，那几条异步入口就不存在
 （同步入口照旧，`call_async` 的补编退回在当前线程上编）。
 
 两道门的口径完全一致：`precheck`（单条体积 / 同名幂等 / 撞静态条目）与 `insert`（总预算 /
