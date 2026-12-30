@@ -161,10 +161,21 @@ pub fn scan(config: &crate::config::Config) -> Scan {
 
     // 只走一遍树：同一文件若同时命中多组 glob，按 route > func > lib 归类
     // （入口优先——一个 route 被当成 lib 会让 G1 的「未声明名字」统计错位）。
+    // 走树时的错误（根不存在、权限不够）不能咽掉：咽掉就变成「扫到 0 个脚本、
+    // 五道门全绿、容器里一条脚本都没有」的假绿。下面是逐条进 `failures`。
     for entry in walkdir::WalkDir::new(&root)
         .follow_links(false)
         .into_iter()
-        .filter_map(Result::ok)
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry),
+            Err(err) => {
+                scan.failures.push(format!(
+                    "语料根 {} 走不下去：{err}（[corpus] root 与 include 对不对？）",
+                    root.display()
+                ));
+                None
+            }
+        })
     {
         if !entry.file_type().is_file() {
             continue;
@@ -227,6 +238,15 @@ pub fn scan(config: &crate::config::Config) -> Scan {
 
     for unit in &scan.units {
         scan.failures.extend(unit.errors.iter().cloned());
+    }
+
+    // 一条脚本都没扫到 = 配置写错（root 指错、glob 拼错、忘了 include），必须硬失败：
+    // 否则 CI 全绿、`build.rs` 造出一个空容器，线上第一条请求就是 `MissingScript`。
+    if scan.units.is_empty() {
+        scan.failures.push(format!(
+            "语料根 {} 下一个 *.js 都没扫到：检查 [corpus] 的 root 与 route/func/lib 三组 glob",
+            root.display()
+        ));
     }
     scan
 }
@@ -884,6 +904,47 @@ export async function main(req) {
         let unit = scan_unit("func/bad.js", "func", "export function main( {");
         assert_eq!(unit.errors.len(), 1, "{:?}", unit.errors);
         assert!(unit.errors[0].contains("bad.js:1"), "{:?}", unit.errors);
+    }
+
+    /// 空语料必须硬失败：否则 CI 全绿、容器里一条脚本都没有，线上第一条请求就 `MissingScript`。
+    fn scan_with_root(root: &str) -> Scan {
+        let dir = std::env::temp_dir().join(format!(
+            "js2rust-scan-{}-{}",
+            std::process::id(),
+            root.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("js2rust.toml");
+        std::fs::write(
+            &cfg,
+            format!("schema = \"v4\"\n[corpus]\nroot = \"{root}\"\n"),
+        )
+        .unwrap();
+        let config = crate::config::Config::load(&cfg).expect("读配置");
+        std::fs::remove_file(&cfg).ok();
+        std::fs::remove_dir_all(&dir).ok();
+        scan(&config)
+    }
+
+    #[test]
+    fn empty_corpus_is_a_hard_failure() {
+        let empty = std::env::temp_dir().join(format!("js2rust-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let scan = scan_with_root(&empty.to_string_lossy());
+        assert!(scan.units.is_empty());
+        assert!(
+            scan.failures.iter().any(|msg| msg.contains("都没扫到")),
+            "{:?}",
+            scan.failures
+        );
+        std::fs::remove_dir_all(&empty).ok();
+    }
+
+    #[test]
+    fn missing_corpus_root_is_a_hard_failure() {
+        let missing = std::env::temp_dir().join(format!("js2rust-missing-{}", std::process::id()));
+        let scan = scan_with_root(&missing.to_string_lossy());
+        assert!(!scan.failures.is_empty(), "根不存在也要报出来");
     }
 
     #[test]
