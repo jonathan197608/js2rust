@@ -41,7 +41,7 @@ fn setup(dynamic: Dynamic) -> Arc<Registry> {
 }
 
 #[test]
-fn define_async_registers_and_is_idempotent() {
+fn define_async_registers_once_and_refuses_re_registration() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

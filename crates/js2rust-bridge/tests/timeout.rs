@@ -88,6 +88,33 @@ fn runaway_module_body_is_interrupted() {
 }
 
 #[test]
+fn runaway_module_body_is_interrupted_via_namespace_async() {
+    // `namespace_async` 是唯一一条公开的「只求值」异步入口，同样得带预算。
+    use rquickjs::{AsyncContext, AsyncRuntime};
+
+    let registry = registry(Some(Duration::from_millis(50)));
+    let runtime = AsyncRuntime::new().expect("异步运行期");
+    futures::executor::block_on(async {
+        registry.install_async(&runtime).await;
+        let ctx = AsyncContext::full(&runtime).await.expect("上下文");
+        // 命名空间对象借用 ctx，不能穿出 `async_with`；这里只关心错误面，丢掉返回值。
+        let err = ctx
+            .async_with(async |ctx| {
+                registry
+                    .namespace_async(&ctx, "js/body_spin.js")
+                    .await
+                    .map(|_| ())
+            })
+            .await
+            .expect_err("模块体死循环也要掐断");
+        assert!(
+            matches!(err, CallError::Timeout { function: None, .. }),
+            "要报 Timeout{{function: None}}，实际 {err:?}"
+        );
+    });
+}
+
+#[test]
 fn normal_script_keeps_working_under_budget() {
     let registry = registry(Some(Duration::from_millis(500)));
     let runtime = rquickjs::Runtime::new().expect("运行期");

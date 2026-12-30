@@ -289,7 +289,8 @@ let out: i64 = ctx.with(|ctx| registry.call(&ctx, "dyn/a.js", "route", ()))?; //
 ## 失控脚本：单次调用的墙钟预算（默认 300 秒）
 
 QuickJS 有一道中断回调，本库把它当**墙钟预算**用：`install` 时挂上中断处理器，`call` /
-`call_async` / `eval` / `eval_async` 进门时写一个截止时刻，跑过就中断。
+`call` / `call_async` / `eval` / `eval_async` / `namespace_async` 进门时写一个截止时刻，跑过就中断——
+**所有公开的求值/调用入口都带预算**（`namespace_async` 是唯一一条只求值的异步入口，漏了它就成了掐不断的口子）。
 
 ```rust,ignore
 let registry = Registry::parse(JS2RUST_BUNDLE)?.with_timeout(Some(Duration::from_secs(300))); // 默认就是 300 秒

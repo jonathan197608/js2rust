@@ -452,18 +452,26 @@ impl Registry {
     }
 
     /// 异步求值脚本，返回它的命名空间（导出随取随用）。
+    ///
+    /// 和 [`Self::eval_async`] 一样带墙钟预算：模块体在 `await` 之前跑的那一段是死循环的
+    /// 高发区，这条公开入口不设预算就会成为唯一一个「掐不断」的口子。
     pub async fn namespace_async<'js>(
         &self,
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
-        self.ensure_registered_async(script).await?;
-        let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
-        let value: Value = promise
-            .into_future()
-            .await
-            .map_err(|err| js_error(ctx, err))?;
-        into_namespace(script, value)
+        let guard = crate::timeout::arm(self.timeout);
+        let outcome = crate::timeout::arm_on_poll(&guard, async {
+            self.ensure_registered_async(script).await?;
+            let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
+            let value: Value = promise
+                .into_future()
+                .await
+                .map_err(|err| js_error(ctx, err))?;
+            into_namespace(script, value)
+        })
+        .await;
+        self.timeout_check(guard, script, None, outcome)
     }
 
     /// 加载 + 求值 + 取命名空间（**同步版**）。走 [`Module::import`]，模块按名字进**上下文**

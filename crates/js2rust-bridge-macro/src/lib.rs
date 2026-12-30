@@ -45,7 +45,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::{format_ident, quote};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, Path, Token};
 
@@ -181,7 +181,7 @@ fn exports_table() -> Result<Vec<Row>, String> {
 /// 生成 `exports` 模块：一脚本一结构，一导出一方法。
 fn wrappers(rows: &[Row]) -> proc_macro2::TokenStream {
     let mut structs = Vec::new();
-    let mut used: BTreeMap<String, usize> = BTreeMap::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
     for Row {
         script,
         ident,
@@ -190,18 +190,21 @@ fn wrappers(rows: &[Row]) -> proc_macro2::TokenStream {
     {
         // 生成期给的名字若不能当标识符（有人手工改过表、或老格式），退回简易清洗，
         // 别让整棵编译树因为一个坏名字全红。
-        let mut base = if syn::parse_str::<Ident>(ident).is_ok() {
+        let base = if syn::parse_str::<Ident>(ident).is_ok() {
             ident.clone()
         } else {
             sanitize(ident)
         };
         // 两个脚本清洗后撞名（`a-b.js` 与 `a_b.js`）时加序号，别让 rustc 报重复定义。
-        let seen = used.entry(base.clone()).or_insert(0);
-        *seen += 1;
-        if *seen > 1 {
-            base = format!("{base}{}", seen);
+        // 加的序号还可能撞上「本来就叫这个名字」的脚本（`a-b.js` 与 `a_b2.js`），
+        // 所以拿集合一路试到没被占为止。
+        let mut candidate = base.clone();
+        let mut serial = 1;
+        while !used.insert(candidate.clone()) {
+            serial += 1;
+            candidate = format!("{base}{serial}");
         }
-        let ident = format_ident!("{}", base);
+        let ident = format_ident!("{}", candidate);
 
         let mut methods = Vec::new();
         for name in names {
@@ -289,7 +292,8 @@ fn is_rust_ident(name: &str) -> bool {
     if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
         return false;
     }
-    !matches!(name, "self" | "Self" | "crate" | "super")
+    // `_` 也不能当方法名：`r#_` 不是合法标识符（它只是通配符，加了 `r#` 更不行）。
+    !matches!(name, "self" | "Self" | "crate" | "super" | "_")
 }
 
 fn syn_error(message: &str) -> TokenStream {
