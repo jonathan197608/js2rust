@@ -28,18 +28,25 @@ pub enum DefineError {
     /// 源码编不过（语法错、`import` 解析不到）。消息里带脚本名与 JS 侧原文。
     Compile(String),
     /// 源码超过单个上限。
-    TooLarge { name: String, bytes: usize, limit: usize },
+    TooLarge {
+        name: String,
+        bytes: usize,
+        limit: usize,
+    },
+    /// 名字与静态容器条目重名：装载器永远优先给静态条目，动态那份存进去也不会被用到。
+    NameTaken { name: String },
 }
 
 impl std::fmt::Display for DefineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DefineError::Compile(text) => write!(f, "{text}"),
-            DefineError::TooLarge {
-                name,
-                bytes,
-                limit,
-            } => write!(
+            DefineError::NameTaken { name } => write!(
+                f,
+                "{name} 与静态语料里的条目重名（装载器优先静态容器，动态那份永远取不到）；\
+                 动态脚本请用 `dyn/` 前缀"
+            ),
+            DefineError::TooLarge { name, bytes, limit } => write!(
                 f,
                 "{name} 的源码 {bytes} B 超过动态脚本上限 {limit} B（这么大的脚本请进静态语料）"
             ),
@@ -58,11 +65,18 @@ struct Inner {
 }
 
 /// 动态脚本的字节码表。可克隆（内部 `Arc`），装进装载器与调用方共享同一份。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Dynamic {
     inner: Arc<RwLock<Inner>>,
     max_entries: usize,
     max_source: usize,
+}
+
+impl Default for Dynamic {
+    /// 与 [`Dynamic::new`] 同义。**不要用 `derive(Default)`**：那样上限是 0，一次登记都收不下。
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for Dynamic {
@@ -141,6 +155,11 @@ impl Dynamic {
         if self.has(name) {
             return Ok(false);
         }
+        if registry.is_static(name) {
+            return Err(DefineError::NameTaken {
+                name: name.to_string(),
+            });
+        }
         let bytecode = registry.compile_one(name, source)?;
         let bytecode = Arc::new(bytecode);
 
@@ -157,6 +176,20 @@ impl Dynamic {
             }
         }
         Ok(true)
+    }
+
+    /// 按**源码内容哈希**登记：名字取 `dyn/<sha256 前 16 位>.js`，返回 `(名字, 是否新编译)`。
+    ///
+    /// 改一个字就是新脚本（新名字），不改就是缓存命中——调用方不必自己维护 id，
+    /// 也不会因为「同名不同源」被 `define` 的幂等语义吞掉。
+    pub fn define_hashed(
+        &self,
+        registry: &Registry,
+        source: &str,
+    ) -> Result<(String, bool), DefineError> {
+        let name = format!("dyn/{}.js", &crate::sha256::hex(source.as_bytes())[..16]);
+        let fresh = self.define(registry, &name, source)?;
+        Ok((name, fresh))
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
@@ -210,7 +243,11 @@ mod tests {
         let registry = tiny_registry(dynamic.clone());
         let src = "export function route(a){ return a + 1; }\n";
         assert!(dynamic.define(&registry, "dyn/a.js", src).expect("登记"));
-        assert!(!dynamic.define(&registry, "dyn/a.js", src).expect("重复登记"));
+        assert!(
+            !dynamic
+                .define(&registry, "dyn/a.js", src)
+                .expect("重复登记")
+        );
         assert_eq!(dynamic.len(), 1);
         assert!(dynamic.get("dyn/a.js").is_some());
     }
@@ -263,7 +300,10 @@ mod tests {
     fn too_large_source_is_refused() {
         let dynamic = Dynamic::with_limits(4, 1024);
         let registry = tiny_registry(dynamic.clone());
-        let big = format!("export function route(){{ return \"{}\"; }}\n", "x".repeat(2000));
+        let big = format!(
+            "export function route(){{ return \"{}\"; }}\n",
+            "x".repeat(2000)
+        );
         let err = dynamic
             .define(&registry, "dyn/big.js", &big)
             .expect_err("超上限要拒");
@@ -331,7 +371,11 @@ mod tests {
         let runtime = Runtime::new().expect("起运行期");
         registry.install(&runtime);
         dynamic
-            .define(&registry, "dyn/x.js", "export function route(){ return 1; }\n")
+            .define(
+                &registry,
+                "dyn/x.js",
+                "export function route(){ return 1; }\n",
+            )
             .expect("登记");
         let ctx = Context::full(&runtime).expect("建上下文");
         let static_out: i64 = ctx.with(|ctx| {
@@ -342,6 +386,56 @@ mod tests {
         assert_eq!(static_out, 8);
         assert!(registry.has("js/util.js") && registry.has("dyn/x.js"));
         assert_eq!(registry.names().count(), 1, "静态条目数不因动态登记而变");
+    }
+
+    #[test]
+    fn default_is_usable_not_a_zero_limit_table() {
+        let dynamic = Dynamic::default();
+        let registry = tiny_registry(dynamic.clone());
+        dynamic
+            .define(
+                &registry,
+                "dyn/ok.js",
+                "export function route(){ return 1; }\n",
+            )
+            .expect("Default 出来的表必须能登记");
+        assert_eq!(dynamic.len(), 1);
+    }
+
+    #[test]
+    fn name_colliding_with_static_entry_is_refused() {
+        let dynamic = Dynamic::new();
+        let registry = tiny_registry(dynamic.clone());
+        let err = dynamic
+            .define(
+                &registry,
+                "js/util.js",
+                "export function double(n){ return n; }\n",
+            )
+            .expect_err("撞静态条目必须拒");
+        assert!(matches!(err, DefineError::NameTaken { .. }), "{err:?}");
+        assert!(dynamic.is_empty(), "拒了就不该留在动态表里");
+        assert!(registry.is_static("js/util.js"));
+    }
+
+    #[test]
+    fn define_hashed_gives_distinct_names_and_hits_cache() {
+        let dynamic = Dynamic::new();
+        let registry = tiny_registry(dynamic.clone());
+        let (first, fresh_a) = dynamic
+            .define_hashed(&registry, "export function route(){ return 1; }\n")
+            .expect("登记");
+        let (again, fresh_b) = dynamic
+            .define_hashed(&registry, "export function route(){ return 1; }\n")
+            .expect("再登记");
+        let (other, fresh_c) = dynamic
+            .define_hashed(&registry, "export function route(){ return 2; }\n")
+            .expect("改内容");
+        assert!(fresh_a && !fresh_b && fresh_c);
+        assert_eq!(first, again, "同源同名字（缓存命中）");
+        assert_ne!(first, other, "改一个字就是新脚本");
+        assert!(first.starts_with("dyn/") && first.ends_with(".js"));
+        assert_eq!(dynamic.len(), 2);
     }
 
     #[test]

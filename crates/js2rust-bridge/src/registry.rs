@@ -25,8 +25,8 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Error as JsError, FromJs, Function, Module, Runtime, Value};
 
 use crate::bundle::{Bundle, BundleError};
-use crate::dynamic::{DefineError, Dynamic};
 use crate::contract::{self, ContractError};
+use crate::dynamic::{DefineError, Dynamic};
 
 /// 容器里「脚本名 → 字节码」的表（借用容器自身的字节，零拷贝）。
 type Entries = Vec<(String, &'static [u8])>;
@@ -91,7 +91,9 @@ pub enum CallError {
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CallError::MissingScript(name) => write!(f, "容器里没有脚本：{name}"),
+            CallError::MissingScript(name) => {
+                write!(f, "静态容器与动态表里都没有这个脚本：{name}")
+            }
             CallError::MissingExport {
                 script,
                 function,
@@ -184,7 +186,8 @@ impl Registry {
     /// `import`（含 `[alias]` 裸名）都能解析；编不过就在登记阶段报错，不留到线上。
     pub(crate) fn compile_one(&self, name: &str, source: &str) -> Result<Vec<u8>, DefineError> {
         let fail = |text: String| DefineError::Compile(format!("{name} 编译失败：{text}"));
-        let runtime = Runtime::new().map_err(|err| fail(format!("起 QuickJS 运行期失败：{err}")))?;
+        let runtime =
+            Runtime::new().map_err(|err| fail(format!("起 QuickJS 运行期失败：{err}")))?;
         runtime.set_loader(
             BundleResolver {
                 entries: self.entries.clone(),
@@ -196,8 +199,8 @@ impl Registry {
                 dynamic: None,
             },
         );
-        let context =
-            rquickjs::Context::full(&runtime).map_err(|err| fail(format!("建上下文失败：{err}")))?;
+        let context = rquickjs::Context::full(&runtime)
+            .map_err(|err| fail(format!("建上下文失败：{err}")))?;
         context.with(|ctx| {
             let module = Module::declare(ctx.clone(), name, source)
                 .map_err(|err| fail(crate::render::describe(&ctx, err)))?;
@@ -226,6 +229,11 @@ impl Registry {
         self.bundle
             .find(script)
             .map(|entry| entry.exports.as_slice())
+    }
+
+    /// 是不是**静态**容器里的条目（动态表不算）。
+    pub fn is_static(&self, script: &str) -> bool {
+        self.bundle.find(script).is_some()
     }
 
     /// 能不能取到这个脚本（静态容器里有，或动态表里已登记）。

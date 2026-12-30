@@ -84,6 +84,13 @@ pub enum BundleError {
     Utf8(&'static str),
     /// 尾部还有多余字节（多半是写坏了）。
     Trailing(usize),
+    /// 计数与剩余字节不成比例：按这个数预分配会直接把内存打爆（损坏或恶意容器）。
+    CountImplausible {
+        what: &'static str,
+        count: u32,
+        remaining: usize,
+        per_item: usize,
+    },
 }
 
 impl std::fmt::Display for BundleError {
@@ -110,6 +117,17 @@ impl std::fmt::Display for BundleError {
                 )
             }
             BundleError::Utf8(what) => write!(f, "{what} 不是 UTF-8"),
+            BundleError::CountImplausible {
+                what,
+                count,
+                remaining,
+                per_item,
+            } => write!(
+                f,
+                "容器里 {what} 计数 {count} 与剩余 {remaining} B 不成比例（每项至少 {per_item} B，\
+                 最多容纳 {} 项）：容器损坏或被人改过",
+                *remaining / (*per_item).max(1)
+            ),
             BundleError::Trailing(n) => write!(f, "容器尾部多出 {n} 字节"),
         }
     }
@@ -178,8 +196,9 @@ impl<'a> Bundle<'a> {
         // fmt 1 没有这一段（0.20.0–0.20.4 的容器）。
         let mut aliases = Vec::new();
         if fmt >= CONTAINER_FMT {
-            let alias_n = cursor.u32("alias_n")?;
-            aliases.reserve(alias_n as usize);
+            // 一条别名最小 8 B（两个 4 B 长度前缀，两个空串）。
+            let alias_n = cursor.count("别名数", 8)?;
+            aliases.reserve(alias_n);
             for _ in 0..alias_n {
                 let name = cursor.string("别名")?;
                 let path = cursor.string("别名目标")?;
@@ -187,17 +206,19 @@ impl<'a> Bundle<'a> {
             }
         }
 
-        let count = cursor.u32("count")?;
+        // 一条条目最小 44 B（脚本名前缀 4 + qbc 长度 4 + sha256 32 + 导出数 4）。
+        let count = cursor.count("条目数", 44)?;
 
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let name = cursor.string("脚本名")?;
             let qbc_len = cursor.u32("qbc_len")? as usize;
             let qbc = cursor.take(qbc_len, "qbc")?;
             let mut digest = [0u8; 32];
             digest.copy_from_slice(cursor.take(32, "sha256")?);
-            let export_n = cursor.u32("export_n")?;
-            let mut exports = Vec::with_capacity(export_n as usize);
+            // 一个导出名最小 4 B（长度前缀，空串）。
+            let export_n = cursor.count("导出名数", 4)?;
+            let mut exports = Vec::with_capacity(export_n);
             for _ in 0..export_n {
                 exports.push(cursor.string("导出名")?);
             }
@@ -296,6 +317,27 @@ impl<'a> Cursor<'a> {
     fn u32(&mut self, what: &'static str) -> Result<u32, BundleError> {
         let bytes = self.take(4, what)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    /// 读一个计数并核对「按剩余字节最多能有几个」：先校验再 `with_capacity`，
+    /// 不让一个坏掉的 u32 直接把内存撑爆。
+    fn count(&mut self, what: &'static str, per_item: usize) -> Result<usize, BundleError> {
+        let raw = self.u32(what)?;
+        let remaining = self.remaining();
+        let per_item = per_item.max(1);
+        if raw as usize > remaining / per_item {
+            return Err(BundleError::CountImplausible {
+                what,
+                count: raw,
+                remaining,
+                per_item,
+            });
+        }
+        Ok(raw as usize)
     }
 
     fn string(&mut self, what: &'static str) -> Result<&'a str, BundleError> {
