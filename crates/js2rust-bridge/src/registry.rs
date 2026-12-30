@@ -369,7 +369,10 @@ impl Registry {
     /// 只求值一个脚本，不调导出（异步版）。
     pub async fn eval_async(&self, ctx: &Ctx<'_>, script: &str) -> Result<(), CallError> {
         let guard = crate::timeout::arm(self.timeout);
-        let outcome = self.namespace_async(ctx, script).await.map(|_| ());
+        let outcome = crate::timeout::arm_on_poll(&guard, async {
+            self.namespace_async(ctx, script).await.map(|_| ())
+        })
+        .await;
         self.timeout_check(guard, script, None, outcome)
     }
 
@@ -435,7 +438,7 @@ impl Registry {
         R: FromJs<'js>,
     {
         let guard = crate::timeout::arm(self.timeout);
-        let outcome = async {
+        let outcome = crate::timeout::arm_on_poll(&guard, async {
             let namespace = self.namespace_async(ctx, script).await?;
             let func = self.export_fn(ctx, &namespace, script, function)?;
             let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
@@ -443,7 +446,7 @@ impl Registry {
                 .await
                 .map_err(|err| js_error(ctx, err))?;
             R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
-        }
+        })
         .await;
         self.timeout_check(guard, script, Some(function), outcome)
     }

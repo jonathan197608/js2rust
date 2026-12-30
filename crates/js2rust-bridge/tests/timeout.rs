@@ -150,3 +150,65 @@ fn runaway_function_is_interrupted_on_async_runtime() {
         );
     });
 }
+
+/// JS 自己吞不掉预算：`try/catch`、`finally { return .. }`、catch 里继续死循环都不行。
+///
+/// 实测这三种写法都在预算到点时返回 `Timeout`（QuickJS 的中断异常不可被 JS 捕获），
+/// 这条把它们钉住——如果有人把中断处理器换成「抛一个普通 JS 异常」，这里会立刻红。
+#[test]
+fn js_cannot_swallow_the_interrupt() {
+    let sources = vec![
+        (
+            "js/swallow.js".to_string(),
+            "export function sneak(){ try { while (true) {} } catch (e) { return 'caught'; } }\n"
+                .to_string(),
+        ),
+        (
+            "js/swallow_finally.js".to_string(),
+            "export function sneak(){ try { while (true) {} } finally { return 7; } }\n"
+                .to_string(),
+        ),
+        (
+            "js/swallow_loop.js".to_string(),
+            "export function sneak(){ for(;;){ try { while (true) {} } catch (e) { } } }\n"
+                .to_string(),
+        ),
+    ];
+    let compiled = js2rust_bridge::compile::compile_sources(&sources, true, false).expect("编译");
+    let entries: Vec<EntryData> = compiled
+        .into_iter()
+        .map(|(name, qbc)| EntryData {
+            name,
+            qbc,
+            exports: Vec::new(),
+        })
+        .collect();
+    let bytes: &'static [u8] = Box::leak(bundle::write(&entries, 0).into_boxed_slice());
+
+    for script in [
+        "js/swallow.js",
+        "js/swallow_finally.js",
+        "js/swallow_loop.js",
+    ] {
+        let registry = Arc::new(
+            Registry::parse(bytes)
+                .expect("解析容器")
+                .with_timeout(Some(Duration::from_millis(50))),
+        );
+        let runtime = rquickjs::Runtime::new().expect("运行期");
+        registry.install(&runtime);
+        let context = rquickjs::Context::full(&runtime).expect("上下文");
+        let started = Instant::now();
+        let out: Result<String, CallError> =
+            context.with(|ctx| registry.call(&ctx, script, "sneak", ()));
+        assert!(
+            matches!(out, Err(CallError::Timeout { .. })),
+            "{script} 的预算被 JS 吞了：{out:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{script} 掐断太慢：{:?}",
+            started.elapsed()
+        );
+    }
+}
