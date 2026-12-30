@@ -15,6 +15,7 @@
 //! - [`bundle`]：`.jshb` 容器的读写与自校验（纯 Rust，无引擎依赖，可单测）；
 //! - [`engine`]：引擎指纹（探针字节码的 sha256，实测而非声明）；
 //! - [`contract`]：装配期检查（容器脚本/别名表自洽、宿主函数能注册）；
+//! - [`dynamic`]：动态脚本的字节码表（登记时编译一次，之后每调用都走字节码）；
 //! - [`registry`]：`install()` / `install_with()`（带宿主注入）/ `call()`（同步运行期）、\n//!   `install_async()` / `call_async()`
 //!   （`AsyncRuntime` + 异步宿主函数）——把容器挂到 `rquickjs` 的模块解析/加载上；
 //! - [`sha256`]：全家唯一的摘要实现（生成期直接复用）；
@@ -27,6 +28,7 @@
 pub mod bundle;
 pub mod compile;
 pub mod contract;
+pub mod dynamic;
 pub mod engine;
 pub mod registry;
 mod render;
@@ -34,6 +36,7 @@ pub mod sha256;
 
 pub use bundle::{Bundle, BundleError, Entry, EntryData, FLAG_STRIP_DEBUG, FLAG_STRIP_SOURCE};
 pub use contract::ContractError;
+pub use dynamic::{DefineError, Dynamic};
 pub use engine::{
     ENGINE_SPEC, FINGERPRINT_FMT, canary_len, engine_fingerprint, engine_fingerprint_hex,
 };

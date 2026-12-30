@@ -25,6 +25,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Error as JsError, FromJs, Function, Module, Runtime, Value};
 
 use crate::bundle::{Bundle, BundleError};
+use crate::dynamic::{DefineError, Dynamic};
 use crate::contract::{self, ContractError};
 
 /// 容器里「脚本名 → 字节码」的表（借用容器自身的字节，零拷贝）。
@@ -132,11 +133,28 @@ pub struct Registry {
     bundle: Bundle<'static>,
     entries: Entries,
     aliases: Vec<(&'static str, &'static str)>,
+    /// 动态脚本的字节码表（`None` = 这个容器只管静态语料）。
+    dynamic: Option<Dynamic>,
 }
 
 impl Registry {
     /// 解析容器并自校验（magic/格式/引擎指纹/条目唯一/别名表/逐条摘要）。
+    ///
+    /// 只管静态语料。要同时接动态脚本，用 [`Registry::parse_with_dynamic`]。
     pub fn parse(bytes: &'static [u8]) -> Result<Self, InstallError> {
+        Self::parse_inner(bytes, None)
+    }
+
+    /// 解析容器，并挂上一张动态脚本字节码表：自此静态与动态在**同一条执行腿**上
+    /// （`install` 之后的装载器既能从容器取字节码，也能从 `dynamic` 取）。
+    pub fn parse_with_dynamic(
+        bytes: &'static [u8],
+        dynamic: Dynamic,
+    ) -> Result<Self, InstallError> {
+        Self::parse_inner(bytes, Some(dynamic))
+    }
+
+    fn parse_inner(bytes: &'static [u8], dynamic: Option<Dynamic>) -> Result<Self, InstallError> {
         let bundle = Bundle::parse(bytes)?;
         bundle.verify_engine()?;
         bundle.verify_digests()?;
@@ -151,6 +169,41 @@ impl Registry {
             bundle,
             entries,
             aliases,
+            dynamic,
+        })
+    }
+
+    /// 动态脚本表的句柄（没挂就是 `None`）。
+    pub fn dynamic(&self) -> Option<&Dynamic> {
+        self.dynamic.as_ref()
+    }
+
+    /// 把一段源码编译成字节码（**不执行**）。
+    ///
+    /// 动态脚本登记走这里：用一次性运行期 + 本容器的装载器编译，所以脚本里的静态
+    /// `import`（含 `[alias]` 裸名）都能解析；编不过就在登记阶段报错，不留到线上。
+    pub(crate) fn compile_one(&self, name: &str, source: &str) -> Result<Vec<u8>, DefineError> {
+        let fail = |text: String| DefineError::Compile(format!("{name} 编译失败：{text}"));
+        let runtime = Runtime::new().map_err(|err| fail(format!("起 QuickJS 运行期失败：{err}")))?;
+        runtime.set_loader(
+            BundleResolver {
+                entries: self.entries.clone(),
+                aliases: self.aliases.clone(),
+                dynamic: None,
+            },
+            BundleLoader {
+                entries: self.entries.clone(),
+                dynamic: None,
+            },
+        );
+        let context =
+            rquickjs::Context::full(&runtime).map_err(|err| fail(format!("建上下文失败：{err}")))?;
+        context.with(|ctx| {
+            let module = Module::declare(ctx.clone(), name, source)
+                .map_err(|err| fail(crate::render::describe(&ctx, err)))?;
+            module
+                .write(crate::compile::runtime_write_options())
+                .map_err(|err| fail(crate::render::describe(&ctx, err)))
         })
     }
 
@@ -175,9 +228,14 @@ impl Registry {
             .map(|entry| entry.exports.as_slice())
     }
 
-    /// 容器里是否有这个脚本。
+    /// 能不能取到这个脚本（静态容器里有，或动态表里已登记）。
     pub fn has(&self, script: &str) -> bool {
         self.bundle.find(script).is_some()
+            || self
+                .dynamic
+                .as_ref()
+                .map(|dynamic| dynamic.has(script))
+                .unwrap_or(false)
     }
 
     /// 把解析器/加载器挂到运行期（重复挂载即替换，幂等）。
@@ -186,9 +244,11 @@ impl Registry {
             BundleResolver {
                 entries: self.entries.clone(),
                 aliases: self.aliases.clone(),
+                dynamic: self.dynamic.clone(),
             },
             BundleLoader {
                 entries: self.entries.clone(),
+                dynamic: self.dynamic.clone(),
             },
         );
     }
@@ -201,9 +261,11 @@ impl Registry {
                 BundleResolver {
                     entries: self.entries.clone(),
                     aliases: self.aliases.clone(),
+                    dynamic: self.dynamic.clone(),
                 },
                 BundleLoader {
                     entries: self.entries.clone(),
+                    dynamic: self.dynamic.clone(),
                 },
             )
             .await;
@@ -289,7 +351,7 @@ impl Registry {
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
-        if self.bundle.find(script).is_none() {
+        if !self.has(script) {
             return Err(CallError::MissingScript(script.to_string()));
         }
         let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
@@ -308,7 +370,7 @@ impl Registry {
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
-        if self.bundle.find(script).is_none() {
+        if !self.has(script) {
             return Err(CallError::MissingScript(script.to_string()));
         }
         let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
@@ -453,6 +515,7 @@ fn js_error(ctx: &Ctx<'_>, err: JsError) -> CallError {
 struct BundleResolver {
     entries: Entries,
     aliases: Vec<(&'static str, &'static str)>,
+    dynamic: Option<Dynamic>,
 }
 
 impl Resolver for BundleResolver {
@@ -467,7 +530,13 @@ impl Resolver for BundleResolver {
             Some((_, target)) => target.to_string(),
             None => resolve(base, name),
         };
-        if self.entries.iter().any(|(entry, _)| entry == &path) {
+        let known = self.entries.iter().any(|(entry, _)| entry == &path)
+            || self
+                .dynamic
+                .as_ref()
+                .map(|dynamic| dynamic.has(&path))
+                .unwrap_or(false);
+        if known {
             Ok(path)
         } else {
             Err(JsError::new_resolving_message(
@@ -481,6 +550,7 @@ impl Resolver for BundleResolver {
 
 struct BundleLoader {
     entries: Entries,
+    dynamic: Option<Dynamic>,
 }
 
 impl Loader for BundleLoader {
@@ -490,8 +560,11 @@ impl Loader for BundleLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js>, JsError> {
-        match self.entries.iter().find(|(entry, _)| entry == name) {
-            Some((_, bytes)) => unsafe { Module::load(ctx.clone(), bytes) },
+        if let Some((_, bytes)) = self.entries.iter().find(|(entry, _)| entry == name) {
+            return unsafe { Module::load(ctx.clone(), bytes) };
+        }
+        match self.dynamic.as_ref().and_then(|dynamic| dynamic.get(name)) {
+            Some(bytes) => unsafe { Module::load(ctx.clone(), bytes.as_slice()) },
             None => Err(JsError::new_loading(name)),
         }
     }

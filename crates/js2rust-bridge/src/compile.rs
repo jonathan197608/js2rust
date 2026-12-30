@@ -46,6 +46,14 @@ pub fn canary_write_options() -> WriteOptions {
     write_options(true, false)
 }
 
+/// 运行期登记**动态脚本**时用的写选项：源码与行号都留着。
+///
+/// 静态语料由 `[bundle].strip_source/strip_debug` 决定；动态脚本不一样——它由人在页面上
+/// 现写，报错必须能指到 `dyn/x.js:12`，strip 掉就只剩字节码偏移，写脚本的人看不懂。
+pub fn runtime_write_options() -> WriteOptions {
+    write_options(false, false)
+}
+
 /// 批量编译：`sources` 是 `(脚本名, 源码)`，名字用相对语料根的路径（`routes/demo.js`）。
 ///
 /// 返回顺序与输入一致。失败信息带文件名与 JS 侧消息，构建期直接可读。
