@@ -195,3 +195,33 @@ let out: Route = ctx
   任何业务全局；漏注册的后果是运行期 `ReferenceError`（一次就能看出来），不是静默 `null`。
 - 别指望 `call()` 帮你做类型投影：参数走 `IntoArgs`、返回走 `FromJs`，类型错了就是
   运行期错误，不在编译期。宿主函数签名请照 `OUT_DIR/js2rust.d.ts` 写（0.20.3 起）。
+
+## 动态脚本：同一份容器里再加一条来源
+
+静态语料走「编译期编字节码」，动态脚本（仓库里存着、运行时才登记）走**同一条执行腿**：
+登记时编一次，之后每次调用都只 `JS_ReadObject`。理由与实测见方案 §十二——模块表按
+**上下文**算，每调用一个新上下文时编译成本每请求都要付一次，字节码才值钱。
+
+```rust,ignore
+let dynamic = js2rust_bridge::Dynamic::new();
+let registry = js2rust_bridge::Registry::parse_with_dynamic(JS2RUST_BUNDLE, dynamic.clone())?;
+registry.install(&runtime);              // 装载器从此同时认容器条目与动态条目
+
+dynamic.define(&registry, "dyn/a.js", source)?;        // 登记（编译一次，可幂等）
+let (name, fresh) = dynamic.define_hashed(&registry, source)?;  // 名字取内容哈希
+let out: i64 = ctx.with(|ctx| registry.call(&ctx, &name, "route", ()))?;
+```
+
+四条硬约束，都在代码里钉着（测试同名）：
+
+1. **动态只能 import 静态语料**。登记用一次性运行期 + 只装静态容器的装载器，所以
+   `import "UtilPub"`（`[alias]` 裸名）能解析，而动态之间互相 import 在**登记阶段**就失败；
+2. **登记即校验**：语法错、import 解析不到，当场 `DefineError::Compile`，不留到线上；
+3. **名字是精确查表的虚拟模块名**（建议 `dyn/<hash>.js`）。不落磁盘、不装 `FileLoader`，
+   重启后由业务重新登记即可；名字与调用名必须逐字一致，前缀只是约定；
+4. **三道门都限流**：条数（默认 256）、单条源码（512 KiB）、整表字节码总预算（16 MiB）。
+   `strip_source = false` 会连源码一起存，只按条数限流等于不限——256 × 512 KiB 是 128 MiB。
+   超预算按登记顺序淘汰最旧的；单条字节码本身超预算直接 `DefineError::Budget`。
+
+与静态条目**撞名会被拒**（`DefineError::NameTaken`）：装载器永远优先静态容器，动态那份
+存进去也取不到，与其静默失效不如当场报错。

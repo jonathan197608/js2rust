@@ -21,6 +21,12 @@ use crate::registry::Registry;
 pub const DEFAULT_MAX_ENTRIES: usize = 256;
 /// 单个动态脚本的源码上限：512 KiB（超过通常说明这不是「测试脚本」，该走静态语料）。
 pub const DEFAULT_MAX_SOURCE: usize = 512 * 1024;
+/// 整张表的字节码总预算：16 MiB。
+///
+/// 只按条数限流是不够的：`strip_source = false`（为保住行号与 `toString`）时条目里带着
+/// 源码，256 条 × 512 KiB 就是 128 MiB——一个反复改脚本的调用方能在几分钟里把内存吃干。
+/// 所以条数与字节数两道门都要有，超了按登记顺序淘汰最旧的。
+pub const DEFAULT_MAX_TOTAL: usize = 16 * 1024 * 1024;
 
 /// 登记阶段可能出的问题。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +41,12 @@ pub enum DefineError {
     },
     /// 名字与静态容器条目重名：装载器永远优先给静态条目，动态那份存进去也不会被用到。
     NameTaken { name: String },
+    /// 这条字节码本身就超过整张表的总预算（淘汰谁都不够放下）。
+    Budget {
+        name: String,
+        bytes: usize,
+        limit: usize,
+    },
 }
 
 impl std::fmt::Display for DefineError {
@@ -50,6 +62,11 @@ impl std::fmt::Display for DefineError {
                 f,
                 "{name} 的源码 {bytes} B 超过动态脚本上限 {limit} B（这么大的脚本请进静态语料）"
             ),
+            DefineError::Budget { name, bytes, limit } => write!(
+                f,
+                "{name} 的字节码 {bytes} B 超过动态表总预算 {limit} B（淘汰其他脚本也放不下，\
+                 这么大的脚本请进静态语料）"
+            ),
         }
     }
 }
@@ -62,6 +79,8 @@ struct Inner {
     entries: HashMap<String, Arc<Vec<u8>>>,
     /// 登记顺序，满了按先进先出淘汰（谁先登记谁先走）。
     order: VecDeque<String>,
+    /// 当前所有字节码的字节数之和（含源码，见 [`DEFAULT_MAX_TOTAL`]）。
+    total_bytes: usize,
 }
 
 /// 动态脚本的字节码表。可克隆（内部 `Arc`），装进装载器与调用方共享同一份。
@@ -70,6 +89,7 @@ pub struct Dynamic {
     inner: Arc<RwLock<Inner>>,
     max_entries: usize,
     max_source: usize,
+    max_total: usize,
 }
 
 impl Default for Dynamic {
@@ -91,13 +111,27 @@ impl Dynamic {
         Self::with_limits(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_SOURCE)
     }
 
-    /// 自定上限（`max_entries` 与单条源码字节数）。
+    /// 自定上限（`max_entries` 与单条源码字节数）。总预算沿用 [`DEFAULT_MAX_TOTAL`]。
     pub fn with_limits(max_entries: usize, max_source: usize) -> Self {
+        Self::with_budgets(max_entries, max_source, DEFAULT_MAX_TOTAL)
+    }
+
+    /// 三道门都自定：条数、单条源码字节、整表字节码总预算。
+    ///
+    /// 三个值都只保证「不为 0」——**不做「低于某值就悄悄抬上去」的兜底**：那样调用方
+    /// 设的预算与你实际生效的预算不一致，排查内存问题时会被误导。
+    pub fn with_budgets(max_entries: usize, max_source: usize, max_total: usize) -> Self {
         Self {
             inner: Arc::new(RwLock::new(Inner::default())),
             max_entries: max_entries.max(1),
-            max_source: max_source.max(1024),
+            max_source: max_source.max(1),
+            max_total: max_total.max(1),
         }
+    }
+
+    /// 当前占用的字节码字节数（含源码）。
+    pub fn total_bytes(&self) -> usize {
+        self.read().total_bytes
     }
 
     /// 已经登记了多少个。
@@ -132,6 +166,7 @@ impl Dynamic {
         let mut inner = self.write();
         inner.entries.clear();
         inner.order.clear();
+        inner.total_bytes = 0;
     }
 
     /// 登记一个动态脚本：**编译一次**成字节码存进来。
@@ -161,7 +196,15 @@ impl Dynamic {
             });
         }
         let bytecode = registry.compile_one(name, source)?;
+        if bytecode.len() > self.max_total {
+            return Err(DefineError::Budget {
+                name: name.to_string(),
+                bytes: bytecode.len(),
+                limit: self.max_total,
+            });
+        }
         let bytecode = Arc::new(bytecode);
+        let bytes = bytecode.len();
 
         let mut inner = self.write();
         if inner.entries.contains_key(name) {
@@ -170,9 +213,15 @@ impl Dynamic {
         }
         inner.entries.insert(name.to_string(), bytecode);
         inner.order.push_back(name.to_string());
-        while inner.order.len() > self.max_entries {
-            if let Some(oldest) = inner.order.pop_front() {
-                inner.entries.remove(&oldest);
+        inner.total_bytes += bytes;
+        // 两道门一起收：条数超了、或总字节超了，都按登记顺序淘汰最旧的。
+        while !inner.order.is_empty()
+            && (inner.order.len() > self.max_entries || inner.total_bytes > self.max_total)
+        {
+            if let Some(oldest) = inner.order.pop_front()
+                && let Some(dropped) = inner.entries.remove(&oldest)
+            {
+                inner.total_bytes -= dropped.len();
             }
         }
         Ok(true)
@@ -436,6 +485,65 @@ mod tests {
         assert_ne!(first, other, "改一个字就是新脚本");
         assert!(first.starts_with("dyn/") && first.ends_with(".js"));
         assert_eq!(dynamic.len(), 2);
+    }
+
+    /// 一条脚本的字节码实测多大（测试自己量，不靠猜：不同引擎版本差得不少）。
+    fn one_script_bytes(registry: &Registry, dynamic: &Dynamic, source: &str) -> usize {
+        dynamic
+            .define(registry, "dyn/measure.js", source)
+            .expect("登记测身脚本");
+        let bytes = dynamic.total_bytes();
+        dynamic.clear();
+        bytes
+    }
+
+    #[test]
+    fn total_budget_evicts_oldest_and_never_overshoots() {
+        // 先量一条多大，再按「3 条」的预算建表：这样预算与引擎版本无关，测的是淘汰逻辑本身。
+        let probe = Dynamic::new();
+        let probe_registry = tiny_registry(probe.clone());
+        let source = |index: usize| format!("export function route(){{ return {index}; }}\n");
+        let per_entry = one_script_bytes(&probe_registry, &probe, &source(0));
+        assert!(per_entry > 0);
+
+        let budget = per_entry * 3 + per_entry / 2;
+        let dynamic = Dynamic::with_budgets(64, 64 * 1024, budget);
+        let registry = tiny_registry(dynamic.clone());
+        for index in 0..12 {
+            dynamic
+                .define(&registry, &format!("dyn/b{index}.js"), &source(index))
+                .expect("登记");
+            assert!(
+                dynamic.total_bytes() <= budget,
+                "第 {index} 次登记后总字节 {} 超预算 {budget}",
+                dynamic.total_bytes()
+            );
+        }
+        assert!(
+            dynamic.len() < 12 && !dynamic.is_empty(),
+            "预算只装得下 3 条，12 条不可能全留（实际 {}）",
+            dynamic.len()
+        );
+        assert!(dynamic.get("dyn/b0.js").is_none(), "最旧的要先走");
+        assert!(dynamic.get("dyn/b11.js").is_some(), "最新的要在");
+    }
+
+    #[test]
+    fn a_single_script_over_the_total_budget_is_refused_outright() {
+        let probe = Dynamic::new();
+        let probe_registry = tiny_registry(probe.clone());
+        let source = "export function route(){ return [1,2,3].map(n => n * 2).join('-'); }\n";
+        let per_entry = one_script_bytes(&probe_registry, &probe, source);
+
+        // 预算只有一条的一半：这条字节码本身放不下，淘汰谁都不够，必须当场拒。
+        let dynamic = Dynamic::with_budgets(8, 64 * 1024, (per_entry / 2).max(1));
+        let registry = tiny_registry(dynamic.clone());
+        let err = dynamic
+            .define(&registry, "dyn/huge.js", source)
+            .expect_err("预算装不下这条");
+        assert!(matches!(err, DefineError::Budget { .. }), "{err:?}");
+        assert!(dynamic.is_empty());
+        assert_eq!(dynamic.total_bytes(), 0);
     }
 
     #[test]
