@@ -142,7 +142,9 @@ pub fn gate(config: &Config, scan: &Scan) -> GateReport {
             }
         }
     } else {
-        report.notes.push("QuickJS 复核已关闭（[contract].quickjs = false）".into());
+        report
+            .notes
+            .push("QuickJS 复核已关闭（[contract].quickjs = false）".into());
     }
 
     report.notes.insert(
@@ -176,10 +178,7 @@ fn resolve(config: &Config, base: &str, spec: &str) -> Resolution {
         return Resolution::Path(normalize("", target));
     }
     if spec.starts_with("./") || spec.starts_with("../") {
-        let base_dir = match base.rsplitn(2, '/').nth(1) {
-            Some(dir) => dir,
-            None => "",
-        };
+        let base_dir = base.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         return Resolution::Path(normalize(base_dir, spec));
     }
     // 裸名（`SyncPub`）不在别名表里：运行期 loader 只认容器条目名，认不出它。
@@ -220,7 +219,8 @@ mod tests {
     use crate::config::Config;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("js2rust-contract-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("js2rust-contract-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("routes")).expect("建目录");
         std::fs::create_dir_all(dir.join("js")).expect("建目录");
         std::fs::write(

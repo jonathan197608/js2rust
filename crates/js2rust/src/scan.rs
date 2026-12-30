@@ -310,7 +310,9 @@ fn collect_imports(program: &Program<'_>, source: &str, unit: &mut Unit) {
         match name {
             ModuleExportName::IdentifierName(id) => id.name.as_str().to_string(),
             ModuleExportName::IdentifierReference(id) => id.name.as_str().to_string(),
-            ModuleExportName::StringLiteral(lit) => lit.value.as_str().unwrap_or_default().to_string(),
+            ModuleExportName::StringLiteral(lit) => {
+                lit.value.as_str().unwrap_or_default().to_string()
+            }
         }
     }
 
@@ -541,6 +543,14 @@ fn collect_exports(program: &Program<'_>, unit: &mut Unit) {
             }
             // `export default` 的导出名恒为 `default`；`export default function f` 里的 `f`
             // 只是文件内的绑定名，不是导出名，别混进来。
+            // `export { a as b } from "m"`：oxc 0.158 把它单列成 `ExportFromDeclaration`，
+            // 导出名是 `exported` 那一侧。漏了这个分支，入口契约会把「转手导出 route 的脚本」
+            // 误报成「没有导出 route」，容器条目表也会缺名字。
+            Statement::ExportFromDeclaration(decl) => {
+                for specifier in &decl.specifiers {
+                    names.push(module_export_name(&specifier.exported));
+                }
+            }
             Statement::ExportDefaultDeclaration(_) => names.push("default".to_string()),
             Statement::ExportAllDeclaration(_) => unit.star_exports = true,
             _ => {}
@@ -884,5 +894,22 @@ export async function main(req) {
         assert!(glob_match("js/*.js", "js/async.js"));
         assert!(!glob_match("js/*.js", "js/deep/async.js"));
         assert!(glob_match("func/*.js", "func/ai_gen.js"));
+    }
+
+    #[test]
+    fn reexport_from_is_recorded_as_export_name() {
+        let unit = crate::scan::scan_unit(
+            "routes/reexport.js",
+            "route",
+            "export { route } from \"../js/impl.js\";\n",
+        );
+        assert!(
+            unit.exports.iter().any(|name| name == "route"),
+            "转手导出的名字要进导出表：{:?}",
+            unit.exports
+        );
+        assert_eq!(unit.import_specs.len(), 1);
+        assert!(unit.import_specs[0].reexport);
+        assert_eq!(unit.import_specs[0].imported, "route");
     }
 }
