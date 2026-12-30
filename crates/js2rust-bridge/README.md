@@ -1,39 +1,57 @@
 # js2rust-bridge
 
-运行期。把生成期产出的 `.jshb` 字节码容器装进宿主**自己**的 rquickjs 引擎，按脚本名调导出——
-不换引擎、不做全量转译，业务 JS 一行不改。
+Runtime. Installs the `.jshb` bytecode container produced at build time into the host's **own**
+rquickjs engine and calls exports by script name — no engine swap, no full transpilation, not a
+single line of business JS changed.
 
 ```rust,ignore
-// 一句话启动：挂容器 → 建上下文 → 注册宿主函数（顺序由本函数固定）
+// One-line startup: install the container → create a context → register host functions
+// (this function fixes the order)
 let (registry, ctx) = js2rust_bridge::install_with(&runtime, BUNDLE, register_hosts)?;
 let out: String = registry.call(&ctx, "routes/118.js", "route", (payload,))?;
 ```
 
-- `registry`：`install()` / `install_with()` + `call()`（同步 `Runtime`），`install_async()` /
-  `call_async()`（`AsyncRuntime`，宿主函数里有 `Async(f)` 时只能走这条）；
-  `Registry::parse` 可离线解析容器，`Registry::exports(script)` 取容器里登记的导出名。
-- **单次调用有墙钟预算**（默认 300 秒，`with_timeout(..)` 改，`None` 关）：跑过就中断，
-  报 `CallError::Timeout`（独立分支，不是 `Js`）。只掐得动 JS 字节码，宿主函数卡住救不了。
-- 异步登记用 `define_async` / `refill_async`：编译走 `spawn_blocking`，不占 async worker
-  （默认 feature `tokio`；关掉后只剩同步入口）。没有 tokio 运行期时不 panic，退回当前线程编译。
-- **动态脚本三条口径**：身份＝内容哈希（`define_hashed` 给 `dyn/<sha256 前16位>.js`）；
-  字节码与源码同生命周期（来源回 `None` 即整体失效，不救活）；**运行期独占**——同名再登记
-  （含并发抢名）报 `DefineError::AlreadyRegistered`，不静默当成功。
-- 预算只覆盖「JS 字节码正在执行」的时间：同步 `await` 不会挂（`CallError::Pending`），
-  异步 `await` 一个永不 resolve 的 promise 属「宿主在等」，靠调用方超时兜。
-- **模块体的颗粒是上下文**（`Module::import` 走上下文的模块表）：同一上下文里只求值一次，
-  后续调用只剩函数调用本身（105 KB 字节码 0.002 ms/次）；换上下文就重新求值。
-  生产形状是「运行期常驻 + 每请求新建上下文」，实测整链 0.58 ms/次（arm64）。
-- `install_with` 的顺序不能调换：`set_loader` 必须在建 `Context` **之前**（`Runtime` 被
-  `Context` 借住后再挂 loader 会 `RefCell already borrowed`），宿主函数必须赶在任何模块求值之前。
-- `bundle`：`.jshb` 读写与自校验（`write` / `Bundle::parse` / `verify_digests` / `verify_engine`），
-  纯 Rust、无引擎依赖，可单测。
-- `engine`：引擎指纹——实测探针字节码的 sha256，字节码与编译它的引擎之间的唯一凭证。
-- `contract`：装配期检查（容器脚本不空/不重、别名表无空名/重名/指向缺失、宿主注册错误的类型）。
-- `compile`：源码 / 模块图 → 字节码，只编译**不执行**（生成期与指纹探针共用）。
-- `sha256`：全家唯一实现，生成期直接复用。
+- `registry`: `install()` / `install_with()` plus `call()` (synchronous `Runtime`), and
+  `install_async()` / `call_async()` (`AsyncRuntime` — the only path when a host function is
+  `Async(f)`). `Registry::parse` can parse a container offline, and `Registry::exports(script)`
+  returns the export names registered in the container.
+- **Each call has a wall-clock budget** (300 s by default, change it with `with_timeout(..)`,
+  `None` disables it): overshooting interrupts the script and reports `CallError::Timeout` (a
+  separate branch, not `Js`). It can only interrupt JS bytecode; a stuck host function is beyond
+  its reach.
+- Async registration uses `define_async` / `refill_async`: compilation runs on `spawn_blocking`
+  and does not occupy an async worker (default feature `tokio`; with it off only the synchronous
+  entry points remain). Without a tokio runtime it does not panic — it falls back to compiling on
+  the current thread.
+- **Three rules for dynamic scripts**: identity is the content hash (`define_hashed` yields
+  `dyn/<first 16 hex chars of sha256>.js`); bytecode and source share one lifetime (the source
+  provider returning `None` invalidates the whole script — nothing is revived); and the script is
+  **exclusive for the runtime's lifetime** — registering the same name again (including concurrent
+  name grabs) reports `DefineError::AlreadyRegistered` instead of quietly succeeding.
+- The budget only covers time spent **executing JS bytecode**: a synchronous `await` never hangs
+  (`CallError::Pending`), while an async `await` on a promise that never resolves means the host is
+  waiting, which is the caller's timeout to enforce.
+- **The granularity of a module body is the context** (`Module::import` goes through the context's
+  module table): within one context it is evaluated once, and later calls cost only the function
+  call itself (0.002 ms per call at 105 KB of bytecode); a new context re-evaluates it. The
+  production shape is "resident runtime + fresh context per request", measured at 0.58 ms per call
+  end to end (arm64).
+- The order inside `install_with` cannot be changed: `set_loader` must come **before** the
+  `Context` is created (attaching a loader after a `Context` has borrowed the `Runtime` yields
+  `RefCell already borrowed`), and host functions must be registered before any module is
+  evaluated.
+- `bundle`: `.jshb` read/write and self-verification (`write` / `Bundle::parse` / `verify_digests` /
+  `verify_engine`), pure Rust with no engine dependency, so it is unit-testable.
+- `engine`: the engine fingerprint — the sha256 of a probe's bytecode, the only credential linking
+  a bytecode blob to the engine that compiled it.
+- `contract`: assembly-time checks (container scripts non-empty and unique, alias table with no
+  empty names, no duplicates, no dangling targets, and the type of host-registration errors).
+- `compile`: source / module graph → bytecode, **compile only, never execute** (shared by build
+  time and the fingerprint probe).
+- `sha256`: the family's only implementation, reused directly at build time.
 
-**同步与异步不能混搭**：同步 `Runtime` 上 JS 真调到 `Async(f)`，rquickjs 会把内部 panic
-变成 JS 异常，只在 JS 侧可见——所以宿主在接线阶段就要定下走哪条路。
+**Synchronous and asynchronous cannot be mixed**: when JS actually reaches an `Async(f)` function
+on a synchronous `Runtime`, rquickjs turns the internal panic into a JS exception that is only
+visible on the JS side — so the host must decide which path it takes while wiring things up.
 
-更多见仓库 `docs/BYTECODE.md`。
+See `docs/BYTECODE.md` in the repository for more.

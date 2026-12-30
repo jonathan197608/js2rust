@@ -1,6 +1,6 @@
 [package]
 name = "js2rust-bridge-macro"
-description = "proc-macro：把 js2rust 生成物（清单与 .jshb 字节码）在编译期接进消费方的 crate。"
+description = "proc-macro: pulls the js2rust artifacts (manifest and .jshb bytecode) into the consumer crate at compile time."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,19 +1,25 @@
 # js2rust
 
-生成期工具。`build.rs` 一句话 `js2rust::build::emit()`（或 `emit_with(|o| ...)` 指定配置）
-即把五道门、清单与字节码容器接进构建；门禁不合就 `panic`，CI 编译期就能拦住。
+Build-time tooling. One line in `build.rs` — `js2rust::build::emit()` (or
+`emit_with(|o| ...)` to point at a specific config) — wires the five gates, the manifest and the
+bytecode container into the build; a failing gate `panic`s, so CI catches it at compile time.
 
-- `build`：根目录推导、目录级 `rerun-if-changed`、构建期门禁、写前比对、
-  `cargo:rustc-env` 指纹、产物自读校验。
-- `config`：`js2rust.toml` v4（`[corpus]/[alias]/[host]/[gates]/[sql]/[graphql]/[typing]/[bundle]`），
-  未知键报错，别名撞名/撞真名在加载期就判死。
-- `scan`：oxc 解析语料，抽取调用点（名字 / 实参个数 / 是否 `await`）、内联 GraphQL 与 SQL 站点、
-  `import` 表、JSDoc 债务；源码只读一遍，门禁与出货共用同一份。
-- `gate`：G1 宿主契约、G2 内联 GraphQL 对照 schema、G3 SQL 拼串、G4 类型债务基线。
-- `graphql`：schema 解析与字段存在性校验（G2 用）。
-- `dts`：从 JSDoc 与扫描结果产出 `.d.ts`，给前端/编辑器用。
-- `bundle`：把语料编译成 QuickJS 字节码并打包 `.jshb`（只编译不执行），写完立即自校验。
-- `manifest`：每文件一行的契约面清单（`\u{1e}` 分隔，头行带配置与引擎指纹）。
-- `sha256`：复用 `js2rust-bridge` 的实现，全家只有一份。
+- `build`: root discovery, directory-level `rerun-if-changed`, build-time gates, compare-before-write,
+  `cargo:rustc-env` fingerprints, and a read-back check of its own output.
+- `config`: `js2rust.toml` v4 (`[corpus]/[alias]/[host]/[gates]/[sql]/[graphql]/[typing]/[bundle]`);
+  unknown keys are rejected, and an alias that collides with another alias or with a real entry name
+  fails at load time.
+- `scan`: parses the corpus with oxc and extracts call sites (name / argument count / whether
+  `await`ed), inline GraphQL and SQL sites, the `import` table and JSDoc debt. The source is read
+  once; gates and artifacts share the same pass.
+- `gate`: G1 host contract, G2 inline GraphQL against the schema, G3 SQL concatenation, G4 type-debt
+  baseline.
+- `graphql`: schema parsing and field-existence validation (used by G2).
+- `dts`: produces a `.d.ts` from JSDoc and scan results, for front-ends and editors.
+- `bundle`: compiles the corpus into QuickJS bytecode and packs `.jshb` (compile only, never
+  execute), then immediately self-verifies what it wrote.
+- `manifest`: one contract-surface line per file (`\u{1e}` separated, with a header line carrying the
+  config and engine fingerprints).
+- `sha256`: reuses the `js2rust-bridge` implementation, so the family has exactly one.
 
-不执行任何 JS，也不生成 Rust 源码（0.5.x 的翻译器已废弃）。
+It executes no JS and generates no Rust source (the 0.5.x translator is obsolete).

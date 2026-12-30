@@ -1,6 +1,6 @@
 [package]
 name = "js2rust-consumer-smoke"
-description = "真实消费方样例（不发布）：build.rs 一句话跑门禁与容器，lib.rs 一句话装容器，测试一句话调导出。"
+description = "Real consumer sample (not published): one line in build.rs runs the gates and the container, one line in lib.rs installs it, one line in tests calls an export."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

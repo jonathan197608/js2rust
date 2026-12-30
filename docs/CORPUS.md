@@ -1,69 +1,76 @@
-# 语料红线：业务语料不进公库
+# Corpus red line: business corpus never enters the public repository
 
-## 铁律
+## Iron rules
 
-1. 仓库里**只允许**脱敏样例：`examples/**/*.js`、`crates/*/tests/**/*.js`。
-2. 业务语料只放仓库外，或仓库根下被 `.gitignore` 忽略的目录（`znpt_graphql/`、`data/`、
-   `corpus/`、`data.zip`）。忽略 ≠ 安全：**判据是 git 索引**。
-3. 三条自动检查，任一条红就停：
+1. **Only** sanitized samples are allowed in the repository: `examples/**/*.js`,
+   `crates/*/tests/**/*.js`.
+2. Business corpus stays outside the repository, or in a directory at the repository root that is
+   ignored by `.gitignore` (`znpt_graphql/`, `data/`, `corpus/`, `data.zip`). Ignored is not the same
+   as safe: **the criterion is the git index**.
+3. Three automated checks; any red one stops the line:
 
-   | 检查 | 位置 |
-   |------|------|
-   | 索引里 `.js` 路径与总量（≤ 512 KB） | `cargo run -p js2rust-audit`、CI `audit` job |
-   | 索引里不许有 `data.zip` / `znpt_graphql/` / `corpus/` | 同上 |
-   | 工作区出现的语料不得被 `git add` | CI 直接 `git ls-files` 复查 |
+   | Check | Where |
+   |-------|-------|
+   | `.js` paths and total size in the index (≤ 512 KB) | `cargo run -p js2rust-audit`, the CI `audit` job |
+   | No `data.zip` / `znpt_graphql/` / `corpus/` in the index | Same as above |
+   | Corpus present in the working tree must never be `git add`ed | CI re-checks with a direct `git ls-files` |
 
-## 现状（2026-12-30）
+## Current state (2026-12-30)
 
-- 远端仓库已**删除重建为空库**，本地 `main` 只有重建后的 10 个提交，历史里没有语料。
-- 本地曾残留一条旧仓库的远程跟踪引用 `origin/master`（`fc39ba35`，686 个提交，
-  带 `znpt_graphql/data.zip` 与整个 `data/**` 语料树）。**索引是干净的，但这比索引更危险**：
-  一句 `git push --all` / `git push --mirror` 就会把它连同语料推回远端。已处置：
+- The remote repository was **deleted and recreated empty**; local `main` holds only the 10 commits
+  made since, and none of the history contains corpus.
+- A stale remote-tracking ref to the old repository used to linger locally: `origin/master`
+  (`fc39ba35`, 686 commits, carrying `znpt_graphql/data.zip` and the whole `data/**` corpus tree).
+  **The index was clean, but this was more dangerous than a dirty index**: a single `git push --all` /
+  `git push --mirror` would have pushed it, corpus and all, back to the remote. Remediated with:
 
   ```bash
-  git update-ref -d refs/remotes/origin/master            # 删掉陈旧引用
+  git update-ref -d refs/remotes/origin/master            # drop the stale ref
   git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
-  git reflog expire --expire=now --all && git gc --prune=now   # 让语料 blob 真的从磁盘消失
+  git reflog expire --expire=now --all && git gc --prune=now   # make the corpus blobs actually disappear from disk
   ```
 
-  处置后 `git count-objects -vH` 为 **280 KiB / 227 个对象**（此前是几百 MB 级）。
-- `cargo run -p js2rust-audit` 现在查两件事：**索引**里不许有语料（`.js` 只许 `examples/`
-  与 `crates/*/tests/`，总量 ≤ 512 KB），以及**所有引用的历史**里不许出现
-  `data.zip` / `znpt_graphql/` / `corpus/`。CI 里另用 shell 直接复查一遍索引。
-- `.gitignore` 覆盖 `/znpt_graphql/`、`/data/`、`/data.zip`、`/corpus/`、`/corpus-private/`、
-  `/.temp/`；audit 会检查这几行还在（删掉等于把门拆了）。
+  Afterwards `git count-objects -vH` reports **280 KiB / 227 objects** (previously in the hundreds of
+  megabytes).
+- `cargo run -p js2rust-audit` now checks two things: no corpus in the **index** (`.js` only under
+  `examples/` and `crates/*/tests/`, total ≤ 512 KB), and no `data.zip` / `znpt_graphql/` / `corpus/`
+  in the **history of every ref**. CI additionally re-checks the index directly with shell commands.
+- `.gitignore` covers `/znpt_graphql/`, `/data/`, `/data.zip`, `/corpus/`, `/corpus-private/`,
+  `/.temp/`; audit verifies those lines are still present (deleting them removes the gate).
 
-## 万一历史里又出现语料（需要 force-push，由仓库所有者手动执行）
+## If corpus ever shows up in history again (needs a force-push, performed manually by the owner)
 
 ```bash
-# 1. 装工具（一次性）
+# 1. Install the tool (one-off)
 pip install git-filter-repo
 
-# 2. 备份：清历史是不可逆的重写
+# 2. Back up: cleaning history is an irreversible rewrite
 git clone --mirror https://github.com/jonathan197608/js2rust.git js2rust-backup.git
 
-# 3. 在干净克隆上重写：删掉语料路径 + 大 blob
+# 3. Rewrite on a clean clone: drop the corpus paths and large blobs
 cd /path/to/js2rust
 git filter-repo --force \
   --path znpt_graphql --invert-paths \
   --path data.zip --invert-paths
 
-# 4. 复查：历史里不应再有 .js / data.zip
-git log --all --pretty=format: --name-only | sort -u | grep -E '\.js$|data\.zip' || echo "干净"
+# 4. Verify: history must no longer contain .js / data.zip
+git log --all --pretty=format: --name-only | sort -u | grep -E '\.js$|data\.zip' || echo "clean"
 
-# 5. force-push（所有协作者都要重新克隆）
-git remote add origin git@github.com:jonathan197608/js2rust.git   # SSH，不用 HTTPS
+# 5. Force-push (every collaborator must re-clone)
+git remote add origin git@github.com:jonathan197608/js2rust.git   # SSH, not HTTPS
 git push --force --all && git push --force --tags
 ```
 
-清理后的校验以 `cargo run -p js2rust-audit` 全绿 + GitHub 仓库搜索 `data.zip` 无结果为准。
+The post-clean verification standard is `cargo run -p js2rust-audit` fully green plus a GitHub
+repository search for `data.zip` returning nothing.
 
-## 本地怎么跑真语料
+## Running the real corpus locally
 
-语料留在仓库外（例如 `D:\app\znpt_graphql\graph`），配置也留在仓库外，用绝对路径指过去：
+Keep the corpus outside the repository (for example `D:\app\znpt_graphql\graph`) and keep the config
+outside too, pointing at it with absolute paths:
 
 ```toml
-# D:\work\znpt-js2rust.toml（不入库）
+# D:\work\znpt-js2rust.toml (not committed)
 schema = "v4"
 
 [corpus]
@@ -77,4 +84,5 @@ libs = ["js/*.js"]
 cargo run -p cargo-js2rust -- check --config D:/work/znpt-js2rust.toml
 ```
 
-产物（清单、`.jshb`、基线）都落在 `OUT_DIR` / 该配置同目录，不会进仓库。
+Artifacts (manifest, `.jshb`, baseline) land in `OUT_DIR` or next to that config and never enter the
+repository.

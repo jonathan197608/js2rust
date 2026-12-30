@@ -1,6 +1,6 @@
 [package]
 name = "js2rust-audit"
-description = "内部审计（不发布）：引擎指纹一致性、清单确定性、以及「仓库里不许出现业务语料」这条红线。"
+description = "Internal audit (not published): engine-fingerprint consistency, manifest determinism, and the red line that no business corpus may appear in the repository."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
