@@ -85,6 +85,11 @@ pub enum CallError {
     Pending(&'static str),
     /// 字节码加载失败（结构损坏等）。
     Bundle(BundleError),
+    /// 按需补编失败：源码来源给了源码，但编不过（语法错、`import` 解析不到）。
+    ///
+    /// 这条**不能**并进 [`CallError::Js`]：它是「脚本本身坏了」，不是运行时异常，
+    /// 调用方该把它当配置/代码问题打日志并告警，而不是重试。
+    Refill { name: String, error: DefineError },
 }
 
 impl std::fmt::Display for CallError {
@@ -119,6 +124,9 @@ impl std::fmt::Display for CallError {
                  宿主函数是 `Async(f)` 时请改用 `install_async` + `call_async`"
             ),
             CallError::Bundle(err) => write!(f, "{err}"),
+            CallError::Refill { name, error } => {
+                write!(f, "按需补编 {name} 失败：{error}")
+            }
         }
     }
 }
@@ -358,9 +366,7 @@ impl Registry {
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
-        if !self.has(script) {
-            return Err(CallError::MissingScript(script.to_string()));
-        }
+        self.ensure_registered(script)?;
         let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
         let value: Value = promise
             .into_future()
@@ -377,9 +383,7 @@ impl Registry {
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
-        if !self.has(script) {
-            return Err(CallError::MissingScript(script.to_string()));
-        }
+        self.ensure_registered(script)?;
         let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
         let value: Value = promise.finish().map_err(|err| match err {
             JsError::WouldBlock => CallError::Pending("模块体"),
@@ -417,6 +421,33 @@ impl Registry {
             script: script.to_string(),
             function: function.to_string(),
         })
+    }
+
+    /// 取脚本前先确保它在表里：静态容器里有就过；没有则**问一次源码来源**补编
+    /// （`Dynamic::set_source_provider`），仍然没有才报 `MissingScript`。
+    ///
+    /// 为什么自愈放在这里：淘汰是按条数/字节数被动发生的，调用方无从预知；把重登记
+    /// 塞回业务侧，等于每个调用点都要写一遍「catch MissingScript → define → 重试」。
+    /// 只试一次、不循环：来源说没有就是没有，反复问只会把错误放大成超时。
+    fn ensure_registered(&self, script: &str) -> Result<(), CallError> {
+        if self.has(script) {
+            return Ok(());
+        }
+        let Some(dynamic) = self.dynamic.as_ref() else {
+            return Err(CallError::MissingScript(script.to_string()));
+        };
+        // 并发补编同名脚本是安全的：`define` 在锁内二次查重，后到的按幂等处理。
+        dynamic
+            .refill(self, script)
+            .map_err(|error| CallError::Refill {
+                name: script.to_string(),
+                error,
+            })?;
+        if self.has(script) {
+            Ok(())
+        } else {
+            Err(CallError::MissingScript(script.to_string()))
+        }
     }
 }
 

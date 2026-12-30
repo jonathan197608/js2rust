@@ -225,3 +225,26 @@ let out: i64 = ctx.with(|ctx| registry.call(&ctx, &name, "route", ()))?;
 
 与静态条目**撞名会被拒**（`DefineError::NameTaken`）：装载器永远优先静态容器，动态那份
 存进去也取不到，与其静默失效不如当场报错。
+
+### 淘汰之后怎么回来：挂一个源码来源，自愈沉在库里
+
+淘汰是按条数/总字节被动发生的，调用方无从预知，所以「淘汰 → 同名再调 → `MissingScript`」
+不该变成每个调用点都要写一遍 `catch → define → 重试`。把源码来源挂上即可：
+
+```rust,ignore
+dynamic.set_source_provider(|name| db.load_script_source(name)); // Option<String>
+let out: i64 = ctx.with(|ctx| registry.call(&ctx, "dyn/a.js", "route", ()))?; // 一次调用
+```
+
+装载器在 miss 时先问一次来源、补编一次，再重试；只试一次不循环（来源说没有就是没有）。
+补编走与 `define` 完全相同的校验，所以自愈不会绕开任何门：
+
+| 情况 | 结果 |
+| --- | --- |
+| 表里已经有 | 不闻不问，直接执行 |
+| 静态容器条目 | 永远不碰来源 |
+| 来源给了源码、编得过 | 补上并执行（业务侧看不到错误） |
+| 来源给 `None` | `CallError::MissingScript(name)`（拼错的名字不会被吞掉） |
+| 来源给了源码、编不过 | `CallError::Refill { name, error }`（当配置/代码问题告警，不要重试） |
+
+注意 `Refill` 是**独立分支**，不并进 `CallError::Js`：那是「脚本本身坏了」，不是运行时异常。

@@ -11,6 +11,10 @@
 //!    那个运行期只装了静态容器的装载器——动态脚本互相 `import` 在登记阶段就会失败，
 //!    不会留到线上才发现；
 //! 2. **登记是幂等的**：同一个名字重复登记直接返回 `Ok(false)`，不重复编译。
+//!
+//! 淘汰之后同名再调会 `MissingScript`——本 crate 只存字节码、不存源码，补不回来。
+//! 想要「被淘汰也能自己长回来」，就把源码来源挂上去（[`Dynamic::set_source_provider`]）：
+//! 装载器查不到时先问业务要源码，补编一次再重试，业务侧只写一次 `call`。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
@@ -81,7 +85,12 @@ struct Inner {
     order: VecDeque<String>,
     /// 当前所有字节码的字节数之和（含源码，见 [`DEFAULT_MAX_TOTAL`]）。
     total_bytes: usize,
+    /// 源码来源：命中淘汰后再被调用时用它补编（不挂就是「淘汰即失效」）。
+    provider: Option<SourceProvider>,
 }
+
+/// 源码来源：给脚本名，回源码；回 `None` 表示「我这儿没有这个脚本」。
+pub type SourceProvider = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// 动态脚本的字节码表。可克隆（内部 `Arc`），装进装载器与调用方共享同一份。
 #[derive(Clone)]
@@ -239,6 +248,45 @@ impl Dynamic {
         let name = format!("dyn/{}.js", &crate::sha256::hex(source.as_bytes())[..16]);
         let fresh = self.define(registry, &name, source)?;
         Ok((name, fresh))
+    }
+
+    /// 挂上源码来源：脚本被淘汰（或被直接按名字调用但还没登记）时，装载器先问它要源码，
+    /// 补编一次再重试。传 `None` 撤掉。
+    ///
+    /// 为什么需要这一步：本 crate 里只有编译产物，源码在业务库里。没有来源时，淘汰之后
+    /// 同名再调只能是 [`crate::CallError::MissingScript`]，调用方得自己重新
+    /// `define` + 重试；有了来源，自愈沉在库里，业务侧只写一次 `call`。
+    ///
+    /// 约束与 [`Self::define`] 完全相同（同名幂等、撞静态条目拒、编不过当场报），
+    /// 所以「自愈」不会绕开任何校验。返回值仍然是 `()`——注册本身不会失败。
+    pub fn set_source_provider(
+        &self,
+        provider: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.write().provider = Some(Arc::new(provider));
+    }
+
+    /// 撤掉源码来源（之后淘汰即失效）。
+    pub fn clear_source_provider(&self) {
+        self.write().provider = None;
+    }
+
+    /// 按需补编：没登记时问一次源码来源，问到就编译登记。
+    ///
+    /// 返回 `Ok(true)` = 这次真的补上了；`Ok(false)` = 表里本来就有，或没有来源 / 来源说没有；
+    /// `Err(_)` = 来源给了源码但编不过（语法错、import 解析不到），必须让调用方看见。
+    pub fn refill(&self, registry: &Registry, name: &str) -> Result<bool, DefineError> {
+        if self.has(name) {
+            return Ok(false);
+        }
+        // 取到 provider 就放锁：编译要几十微秒到毫秒量级，不能攥着写锁做。
+        let Some(provider) = self.read().provider.clone() else {
+            return Ok(false);
+        };
+        let Some(source) = provider(name) else {
+            return Ok(false);
+        };
+        self.define(registry, name, &source)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
