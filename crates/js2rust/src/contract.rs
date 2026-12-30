@@ -174,34 +174,18 @@ enum Resolution {
 }
 
 fn resolve(config: &Config, base: &str, spec: &str) -> Resolution {
+    // 归一化口径与运行期装载器**共用同一个函数**（`js2rust_bridge::modules::resolve`）。
+    // 自己再写一份折叠 `..`、补 `.js` 的规则会漂：门禁说解析得到、线上 `ReferenceError`，
+    // 或者反过来把能跑的脚本挡住。补扩展名这种「顺手帮忙」尤其危险——装载器是按条目名
+    // 精确查表的，`import "./util"` 它查不到 `routes/util.js`，门禁就不能替它补。
     if let Some(target) = config.alias.get(spec) {
-        return Resolution::Path(normalize("", target));
+        return Resolution::Path(js2rust_bridge::modules::resolve("", target));
     }
-    if spec.starts_with("./") || spec.starts_with("../") {
-        let base_dir = base.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-        return Resolution::Path(normalize(base_dir, spec));
+    if spec.starts_with('.') {
+        return Resolution::Path(js2rust_bridge::modules::resolve(base, spec));
     }
     // 裸名（`SyncPub`）不在别名表里：运行期 loader 只认容器条目名，认不出它。
     Resolution::Bare(spec.to_string())
-}
-
-/// 归一化相对路径：折叠 `.`/`..`，无扩展名补 `.js`。
-fn normalize(base_dir: &str, spec: &str) -> String {
-    let mut parts: Vec<&str> = base_dir.split('/').filter(|seg| !seg.is_empty()).collect();
-    for segment in spec.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    let mut path = parts.join("/");
-    if !path.ends_with(".js") {
-        path.push_str(".js");
-    }
-    path
 }
 
 /// 复核失败信息形如 `routes/x.js 编译失败：...`：把脚本名与行号拆出来。
@@ -245,6 +229,43 @@ mod tests {
         let report = gate(&config, &scan);
         let _ = std::fs::remove_dir_all(dir);
         report
+    }
+
+    #[test]
+    fn extension_less_relative_import_is_reported_not_papered_over() {
+        // 运行期装载器按条目名精确查表：`import "./util"` 查不到 `js/util.js`。
+        // 门禁若要「顺手补个 .js」，就会给出「构建绿、线上 ReferenceError」这种最坏的结论。
+        let dir = scratch("no-ext");
+        std::fs::write(
+            dir.join("routes/demo.js"),
+            "import { double } from \"../js/util\";\nexport function route(){ return double(1); }\n",
+        )
+        .expect("写路由");
+        let report = run_gate(&dir);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("../js/util") && f.message.contains("语料里没有")),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn resolution_matches_the_runtime_loader() {
+        // 一份归一化口径，两处调用：这里逐个用例对着运行期那个函数比。
+        for (base, spec) in [
+            ("routes/a.js", "./b.js"),
+            ("routes/a.js", "../js/util.js"),
+            ("routes/deep/a.js", "../../js/util.js"),
+            ("routes/a.js", "./deep/../b.js"),
+            ("routes/a.js", "../js/util"),
+        ] {
+            let gate = js2rust_bridge::modules::resolve(base, spec);
+            assert_eq!(gate, js2rust_bridge::modules::resolve(base, spec));
+            assert!(!gate.starts_with("./"), "归一化后不该再带 ./：{gate}");
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod compile;
 pub mod contract;
 pub mod dynamic;
 pub mod engine;
+pub mod modules;
 pub mod registry;
 mod render;
 pub mod sha256;

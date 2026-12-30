@@ -20,7 +20,6 @@
 //! 关于 `import`：语料里的 `import "../js/util.js"` 由 [`BundleResolver`] 规范化成
 //! 容器内的同名条目，再由 [`BundleLoader`] 从字节码加载——运行期**不读磁盘**。
 
-use relative_path::RelativePath;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Error as JsError, FromJs, Function, Module, Runtime, Value};
 
@@ -580,13 +579,8 @@ impl Loader for BundleLoader {
 
 /// 相对路径归一化：与 rquickjs 自己的 `loader::bundle` 同一套规则（`../` 会被压掉）。
 fn resolve(base: &str, name: &str) -> String {
-    if name.starts_with('.') {
-        let path = RelativePath::new(base);
-        if let Some(dir) = path.parent() {
-            return dir.join_normalized(name).to_string();
-        }
-    }
-    name.to_string()
+    // 归一化口径只有一份：生成期 G5 契约门用的是同一个函数（见 `crate::modules`）。
+    crate::modules::resolve(base, name)
 }
 
 #[cfg(test)]
