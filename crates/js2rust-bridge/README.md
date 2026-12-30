@@ -12,6 +12,10 @@ let out: String = registry.call(&ctx, "routes/118.js", "route", (payload,))?;
 - `registry`：`install()` / `install_with()` + `call()`（同步 `Runtime`），`install_async()` /
   `call_async()`（`AsyncRuntime`，宿主函数里有 `Async(f)` 时只能走这条）；
   `Registry::parse` 可离线解析容器，`Registry::exports(script)` 取容器里登记的导出名。
+- **单次调用有墙钟预算**（默认 300 秒，`with_timeout(..)` 改，`None` 关）：跑过就中断，
+  报 `CallError::Timeout`（独立分支，不是 `Js`）。只掐得动 JS 字节码，宿主函数卡住救不了。
+- 异步登记用 `define_async` / `refill_async`：编译走 `spawn_blocking`，不占 async worker
+  （默认 feature `tokio`；关掉后只剩同步入口）。
 - **模块体的颗粒是上下文**（`Module::import` 走上下文的模块表）：同一上下文里只求值一次，
   后续调用只剩函数调用本身（105 KB 字节码 0.002 ms/次）；换上下文就重新求值。
   生产形状是「运行期常驻 + 每请求新建上下文」，实测整链 0.58 ms/次（arm64）。

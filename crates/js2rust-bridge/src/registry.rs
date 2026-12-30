@@ -103,6 +103,19 @@ pub enum CallError {
     /// 这条**不能**并进 [`CallError::Js`]：它是「脚本本身坏了」，不是运行时异常，
     /// 调用方该把它当配置/代码问题打日志并告警，而不是重试。
     Refill { name: String, error: DefineError },
+    /// 脚本跑过单次调用预算（默认 300 秒）被中断。
+    ///
+    /// 这条**不能**并进 [`CallError::Js`]：它不是脚本抛的异常，而是宿主主动掐断的。
+    /// 中断之后该运行期不再可信（模块可能停在半求值），业务形状是每请求一个新运行期，
+    /// 丢掉即可；共用运行期的宿主必须自己丢弃它。
+    Timeout {
+        /// 脚本名。
+        script: String,
+        /// 被调导出（`eval` 只求值模块体时为 `None`）。
+        function: Option<String>,
+        /// 预算时长。
+        limit: std::time::Duration,
+    },
 }
 
 impl std::fmt::Display for CallError {
@@ -140,6 +153,22 @@ impl std::fmt::Display for CallError {
             CallError::Refill { name, error } => {
                 write!(f, "按需补编 {name} 失败：{error}")
             }
+            CallError::Timeout {
+                script,
+                function,
+                limit,
+            } => {
+                let what = match function {
+                    Some(function) => format!("{script} 的 {function}"),
+                    None => script.clone(),
+                };
+                write!(
+                    f,
+                    "{what} 跑过单次调用预算（{} 秒）已被中断：脚本里有死循环/无界递归，\
+                     或宿主函数卡住了（宿主函数在 Rust 里，中断处理器掐不到它）",
+                    limit.as_secs_f64()
+                )
+            }
         }
     }
 }
@@ -160,6 +189,8 @@ pub struct Registry {
     aliases: AliasTable,
     /// 动态脚本的字节码表（`None` = 这个容器只管静态语料）。
     dynamic: Option<Dynamic>,
+    /// 单次调用的墙钟预算（`None` = 不限）。默认 [`crate::timeout::DEFAULT_TIMEOUT`]。
+    timeout: Option<std::time::Duration>,
 }
 
 impl Registry {
@@ -198,7 +229,23 @@ impl Registry {
             entries,
             aliases,
             dynamic,
+            timeout: Some(crate::timeout::DEFAULT_TIMEOUT),
         })
+    }
+
+    /// 改单次调用的墙钟预算（`None` = 不限，`Some(0)` 等同不限）。
+    ///
+    /// 预算由运行期上的 QuickJS 中断处理器执行：脚本跑过 300 秒（默认）就被中断，
+    /// `call` / `call_async` 返回 [`CallError::Timeout`]。**必须在 `install` 之前设**，
+    /// 处理器是在 `install` 时挂上去的。
+    pub fn with_timeout(mut self, limit: Option<std::time::Duration>) -> Self {
+        self.timeout = limit.filter(|limit| !limit.is_zero());
+        self
+    }
+
+    /// 当前的单次调用预算。
+    pub fn timeout(&self) -> Option<std::time::Duration> {
+        self.timeout
     }
 
     /// 动态脚本表的句柄（没挂就是 `None`）。
@@ -211,29 +258,19 @@ impl Registry {
     /// 动态脚本登记走这里：用一次性运行期 + 本容器的装载器编译，所以脚本里的静态
     /// `import`（含 `[alias]` 裸名）都能解析；编不过就在登记阶段报错，不留到线上。
     pub(crate) fn compile_one(&self, name: &str, source: &str) -> Result<Vec<u8>, DefineError> {
-        let fail = |text: String| DefineError::Compile(format!("{name} 编译失败：{text}"));
-        let runtime =
-            Runtime::new().map_err(|err| fail(format!("起 QuickJS 运行期失败：{err}")))?;
-        runtime.set_loader(
-            BundleResolver {
-                entries: Arc::clone(&self.entries),
-                aliases: Arc::clone(&self.aliases),
-                dynamic: None,
-            },
-            BundleLoader {
-                entries: Arc::clone(&self.entries),
-                dynamic: None,
-            },
-        );
-        let context = rquickjs::Context::full(&runtime)
-            .map_err(|err| fail(format!("建上下文失败：{err}")))?;
-        context.with(|ctx| {
-            let module = Module::declare(ctx.clone(), name, source)
-                .map_err(|err| fail(crate::render::describe(&ctx, err)))?;
-            module
-                .write(crate::compile::runtime_write_options())
-                .map_err(|err| fail(crate::render::describe(&ctx, err)))
-        })
+        self.compile_snapshot().compile(name, source)
+    }
+
+    /// 编译一份动态脚本所需的全部东西：两张 `Arc` 表（静态条目 + 别名）。
+    ///
+    /// 之所以抽出来：`spawn_blocking` 要 `'static`，而 `&Registry` 借不到阻塞线程上去。
+    /// 两张表本来就是 `Arc`，克隆只是两次引用计数自增——**装的是同一份数据**，
+    /// 因此后台线程编出来的字节码与前台编的完全一致（装载器、别名解析都是同一套）。
+    pub(crate) fn compile_snapshot(&self) -> CompileSnapshot {
+        CompileSnapshot {
+            entries: Arc::clone(&self.entries),
+            aliases: Arc::clone(&self.aliases),
+        }
     }
 
     /// 容器里的全部脚本名（容器顺序）。
@@ -276,7 +313,13 @@ impl Registry {
     ///
     /// 这两句是**每请求一次**的（每请求一个新运行期）：表用 `Arc` 共享，装配成本只剩
     /// 两次引用计数自增。
+    ///
+    /// 设了预算（默认有）时，这里会**覆盖**运行期上已有的 QuickJS 中断处理器：宿主如果
+    /// 自己用中断处理器做别的事（停止标志、内存闸），需要把两套逻辑合并后再自己挂。
     pub fn install(&self, runtime: &Runtime) {
+        if self.timeout.is_some() {
+            runtime.set_interrupt_handler(Some(Box::new(crate::timeout::handler_fires)));
+        }
         let (entries, aliases) = self.shared_tables();
         runtime.set_loader(
             BundleResolver {
@@ -293,7 +336,13 @@ impl Registry {
 
     /// 挂到 [`rquickjs::AsyncRuntime`]：异步运行期的 `set_loader` 是 `async` 的，
     /// 同步版 `install` 拿不到锁，只能另开这一条。
+    /// 同 [`Self::install`]：设了预算就会覆盖运行期上已有的中断处理器。
     pub async fn install_async(&self, runtime: &rquickjs::AsyncRuntime) {
+        if self.timeout.is_some() {
+            runtime
+                .set_interrupt_handler(Some(Box::new(crate::timeout::handler_fires)))
+                .await;
+        }
         let (entries, aliases) = self.shared_tables();
         runtime
             .set_loader(
@@ -312,12 +361,16 @@ impl Registry {
 
     /// 只求值一个脚本（模块体跑一遍），不调导出（同步版）。
     pub fn eval(&self, ctx: &Ctx<'_>, script: &str) -> Result<(), CallError> {
-        self.namespace(ctx, script).map(|_| ())
+        let guard = crate::timeout::arm(self.timeout);
+        let outcome = self.namespace(ctx, script).map(|_| ());
+        self.timeout_check(guard, script, None, outcome)
     }
 
     /// 只求值一个脚本，不调导出（异步版）。
     pub async fn eval_async(&self, ctx: &Ctx<'_>, script: &str) -> Result<(), CallError> {
-        self.namespace_async(ctx, script).await.map(|_| ())
+        let guard = crate::timeout::arm(self.timeout);
+        let outcome = self.namespace_async(ctx, script).await.map(|_| ());
+        self.timeout_check(guard, script, None, outcome)
     }
 
     /// 求值脚本并调它的一个导出（**同步版**）。`args` 是 rquickjs 的实参元组
@@ -346,11 +399,15 @@ impl Registry {
         A: rquickjs::function::IntoArgs<'js>,
         R: FromJs<'js>,
     {
-        let namespace = self.namespace(ctx, script)?;
-        let func = self.export_fn(ctx, &namespace, script, function)?;
-        let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
-        let value = settle(ctx, value, "导出函数")?;
-        R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
+        let guard = crate::timeout::arm(self.timeout);
+        let outcome = (|| {
+            let namespace = self.namespace(ctx, script)?;
+            let func = self.export_fn(ctx, &namespace, script, function)?;
+            let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
+            let value = settle(ctx, value, "导出函数")?;
+            R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
+        })();
+        self.timeout_check(guard, script, Some(function), outcome)
     }
 
     /// 求值脚本并调它的一个导出（**异步版**）。
@@ -377,13 +434,18 @@ impl Registry {
         A: rquickjs::function::IntoArgs<'js>,
         R: FromJs<'js>,
     {
-        let namespace = self.namespace_async(ctx, script).await?;
-        let func = self.export_fn(ctx, &namespace, script, function)?;
-        let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
-        let value = settle_async(value)
-            .await
-            .map_err(|err| js_error(ctx, err))?;
-        R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
+        let guard = crate::timeout::arm(self.timeout);
+        let outcome = async {
+            let namespace = self.namespace_async(ctx, script).await?;
+            let func = self.export_fn(ctx, &namespace, script, function)?;
+            let value: Value<'js> = func.call(args).map_err(|err| js_error(ctx, err))?;
+            let value = settle_async(value)
+                .await
+                .map_err(|err| js_error(ctx, err))?;
+            R::from_js(ctx, value).map_err(|err| js_error(ctx, err))
+        }
+        .await;
+        self.timeout_check(guard, script, Some(function), outcome)
     }
 
     /// 异步求值脚本，返回它的命名空间（导出随取随用）。
@@ -392,7 +454,7 @@ impl Registry {
         ctx: &Ctx<'js>,
         script: &str,
     ) -> Result<rquickjs::Object<'js>, CallError> {
-        self.ensure_registered(script)?;
+        self.ensure_registered_async(script).await?;
         let promise = Module::import(ctx, script).map_err(|err| js_error(ctx, err))?;
         let value: Value = promise
             .into_future()
@@ -449,6 +511,61 @@ impl Registry {
         })
     }
 
+    /// 异步侧的「确保在表里」：miss 时把补编挪到阻塞线程池（开了 `tokio` feature 时）。
+    ///
+    /// 若这里直接调同步版，补编会在这个 async 任务所在的 worker 上编 QuickJS——
+    /// 语料一大就是几百微秒到几毫秒，Busy worker 会连带把同线程上的其它请求一起拖住。
+    #[cfg(feature = "tokio")]
+    async fn ensure_registered_async(&self, script: &str) -> Result<(), CallError> {
+        if self.has(script) {
+            return Ok(());
+        }
+        let Some(dynamic) = self.dynamic.as_ref() else {
+            return Err(CallError::MissingScript(script.to_string()));
+        };
+        dynamic
+            .refill_async(self, script)
+            .await
+            .map_err(|error| CallError::Refill {
+                name: script.to_string(),
+                error,
+            })?;
+        if self.has(script) {
+            Ok(())
+        } else {
+            Err(CallError::MissingScript(script.to_string()))
+        }
+    }
+
+    /// 没开 `tokio` feature 时的异步侧：退回同步补编（没有阻塞线程池可用）。
+    #[cfg(not(feature = "tokio"))]
+    async fn ensure_registered_async(&self, script: &str) -> Result<(), CallError> {
+        self.ensure_registered(script)
+    }
+
+    /// 收口超时判定：结果出错且预算已耗尽，就换成 [`CallError::Timeout`]。
+    ///
+    /// 只在出错时判：正常返回的调用哪怕刚好压着预算跑完，也不该被标成超时。
+    fn timeout_check<T>(
+        &self,
+        guard: crate::timeout::Guard,
+        script: &str,
+        function: Option<&str>,
+        outcome: Result<T, CallError>,
+    ) -> Result<T, CallError> {
+        let expired = guard.expired();
+        let limit = self.timeout;
+        drop(guard);
+        match outcome {
+            Err(_) if expired => Err(CallError::Timeout {
+                script: script.to_string(),
+                function: function.map(str::to_string),
+                limit: limit.unwrap_or_default(),
+            }),
+            other => other,
+        }
+    }
+
     /// 取脚本前先确保它在表里：静态容器里有就过；没有则**问一次源码来源**补编
     /// （`Dynamic::set_source_provider`），仍然没有才报 `MissingScript`。
     ///
@@ -474,6 +591,46 @@ impl Registry {
         } else {
             Err(CallError::MissingScript(script.to_string()))
         }
+    }
+}
+
+/// 编一份动态脚本用的「快照」：静态条目表 + 别名表（都是 `Arc`，可搬去别的线程）。
+///
+/// 生产代码不直接用它——`Dynamic::define` / `define_async` 内部会取一份。
+/// 它存在的唯一理由是让 `spawn_blocking` 拿到 `'static` 的入参。
+#[derive(Clone)]
+pub(crate) struct CompileSnapshot {
+    entries: Entries,
+    aliases: AliasTable,
+}
+
+impl CompileSnapshot {
+    /// 编译（**不执行**）：用一次性运行期 + 本容器的装载器，所以脚本里的静态 `import`
+    /// （含 `[alias]` 裸名）都能解析；编不过就在这里报，不留到线上。
+    pub(crate) fn compile(&self, name: &str, source: &str) -> Result<Vec<u8>, DefineError> {
+        let fail = |text: String| DefineError::Compile(format!("{name} 编译失败：{text}"));
+        let runtime =
+            Runtime::new().map_err(|err| fail(format!("起 QuickJS 运行期失败：{err}")))?;
+        runtime.set_loader(
+            BundleResolver {
+                entries: Arc::clone(&self.entries),
+                aliases: Arc::clone(&self.aliases),
+                dynamic: None,
+            },
+            BundleLoader {
+                entries: Arc::clone(&self.entries),
+                dynamic: None,
+            },
+        );
+        let context = rquickjs::Context::full(&runtime)
+            .map_err(|err| fail(format!("建上下文失败：{err}")))?;
+        context.with(|ctx| {
+            let module = Module::declare(ctx.clone(), name, source)
+                .map_err(|err| fail(crate::render::describe(&ctx, err)))?;
+            module
+                .write(crate::compile::runtime_write_options())
+                .map_err(|err| fail(crate::render::describe(&ctx, err)))
+        })
     }
 }
 

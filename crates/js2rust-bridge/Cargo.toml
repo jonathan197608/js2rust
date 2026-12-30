@@ -16,6 +16,17 @@ categories = ["development-tools"]
 name = "js2rust_bridge"
 path = "src/lib.rs"
 
+[features]
+default = ["tokio"]
+# 异步入口（`define_async` / `refill_async` / `call_async` 里的补编）把编译挪到阻塞线程池。
+# 不用 tokio 的宿主可以 `default-features = false`，那几条异步入口就不存在（同步入口照旧）。
+tokio = ["dep:tokio"]
+
 [dependencies]
 rquickjs.workspace = true
 relative-path.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

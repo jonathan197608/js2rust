@@ -189,6 +189,19 @@ impl Dynamic {
         name: &str,
         source: &str,
     ) -> Result<bool, DefineError> {
+        if !self.precheck(registry, name, source)? {
+            return Ok(false);
+        }
+        let bytecode = registry.compile_one(name, source)?;
+        self.insert(name, bytecode)
+    }
+
+    /// 登记前的三道门：单条源码体积、同名幂等、撞静态条目。
+    ///
+    /// 返回 `Ok(true)` = 该编了；`Ok(false)` = 同名已在表里（幂等，直接返回不编译）。
+    /// 抽出来是为了让同步与异步两条路走**完全一样**的门，异步版不会因为换了个线程
+    /// 就漏掉某道检查。
+    fn precheck(&self, registry: &Registry, name: &str, source: &str) -> Result<bool, DefineError> {
         if source.len() > self.max_source {
             return Err(DefineError::TooLarge {
                 name: name.to_string(),
@@ -204,7 +217,11 @@ impl Dynamic {
                 name: name.to_string(),
             });
         }
-        let bytecode = registry.compile_one(name, source)?;
+        Ok(true)
+    }
+
+    /// 编译产物入库：总预算门、并发查重、按登记顺序淘汰。
+    fn insert(&self, name: &str, bytecode: Vec<u8>) -> Result<bool, DefineError> {
         if bytecode.len() > self.max_total {
             return Err(DefineError::Budget {
                 name: name.to_string(),
@@ -217,7 +234,7 @@ impl Dynamic {
 
         let mut inner = self.write();
         if inner.entries.contains_key(name) {
-            // 并发登记同名：谁先落谁算，后到的按幂等处理。
+            // 并发登记同名：谁先落谁算，后到的按幂等处理（等价于「已存在」）。
             return Ok(false);
         }
         inner.entries.insert(name.to_string(), bytecode);
@@ -247,6 +264,53 @@ impl Dynamic {
     ) -> Result<(String, bool), DefineError> {
         let name = format!("dyn/{}.js", &crate::sha256::hex(source.as_bytes())[..16]);
         let fresh = self.define(registry, &name, source)?;
+        Ok((name, fresh))
+    }
+
+    /// 登记一个动态脚本（**异步版**）：编译挪到阻塞线程池，不占 async worker。
+    ///
+    /// 与 [`Self::define`] 的差别只有一个：编译发生在 `spawn_blocking` 的线程上。
+    /// 三道门、总预算门、并发淘汰全部共用同一份代码（`precheck` / `insert`），
+    /// 所以两条路的语义一模一样，只有「谁来干这几十微秒的活」不同。
+    ///
+    /// 为什么需要它：编译要新建一个 QuickJS 运行期（≈几十微秒到毫秒，语料大的更久），
+    /// 直接在 `async` 上下文里跑会把 tokio worker 占住——那正是「同步 API 用在异步里」
+    /// 的经典坑。
+    ///
+    /// ```rust,ignore
+    /// dynamic.define_async(&registry, "dyn/x.js", source).await?;
+    /// ```
+    #[cfg(feature = "tokio")]
+    pub async fn define_async(
+        &self,
+        registry: &Registry,
+        name: &str,
+        source: &str,
+    ) -> Result<bool, DefineError> {
+        if !self.precheck(registry, name, source)? {
+            return Ok(false);
+        }
+        let snapshot = registry.compile_snapshot();
+        let name_owned = name.to_string();
+        let source_owned = source.to_string();
+        let bytecode =
+            tokio::task::spawn_blocking(move || snapshot.compile(&name_owned, &source_owned))
+                .await
+                .map_err(|err| {
+                    DefineError::Compile(format!("{name} 编译任务没跑完（阻塞线程池异常）：{err}"))
+                })??;
+        self.insert(name, bytecode)
+    }
+
+    /// 按源码哈希登记（**异步版**），语义同 [`Self::define_hashed`]。
+    #[cfg(feature = "tokio")]
+    pub async fn define_hashed_async(
+        &self,
+        registry: &Registry,
+        source: &str,
+    ) -> Result<(String, bool), DefineError> {
+        let name = format!("dyn/{}.js", &crate::sha256::hex(source.as_bytes())[..16]);
+        let fresh = self.define_async(registry, &name, source).await?;
         Ok((name, fresh))
     }
 
@@ -287,6 +351,24 @@ impl Dynamic {
             return Ok(false);
         };
         self.define(registry, name, &source)
+    }
+
+    /// 按需补编（**异步版**）：编译走阻塞线程池，其余与 [`Self::refill`] 一致。
+    ///
+    /// 取源码来源那一步是**同步回调**（业务侧通常是查库或查内存表）。它不得不在当前线程
+    /// 上跑，但那是业务自己的选择；能不能挪也是业务的事——本库只保证「编译不占 worker」。
+    #[cfg(feature = "tokio")]
+    pub async fn refill_async(&self, registry: &Registry, name: &str) -> Result<bool, DefineError> {
+        if self.has(name) {
+            return Ok(false);
+        }
+        let Some(provider) = self.read().provider.clone() else {
+            return Ok(false);
+        };
+        let Some(source) = provider(name) else {
+            return Ok(false);
+        };
+        self.define_async(registry, name, &source).await
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {

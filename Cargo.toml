@@ -56,6 +56,9 @@ rquickjs = { version = "0.14", default-features = false, features = ["std", "loa
 relative-path = "1"
 # 只给测试用：`AsyncRuntime` 那几条 e2e 需要一个小 executor 跑 `block_on`。
 futures = "0.3"
+# 只给 `js2rust-bridge` 的异步入口用：把「编译一份动态脚本」挪到阻塞线程池，
+# 不占 async worker。只开 `rt`，不要 runtime 全家桶。
+tokio = { version = "1", default-features = false, features = ["rt"] }
 
 # 内部互引：版本 + 路径双写，本地用路径、发布解析版本。
 js2rust = { version = "0.20.6", path = "crates/js2rust" }

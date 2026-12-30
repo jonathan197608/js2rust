@@ -34,6 +34,8 @@ pub mod modules;
 pub mod registry;
 mod render;
 pub mod sha256;
+/// 失控脚本的硬超时。
+pub mod timeout;
 
 pub use bundle::{Bundle, BundleError, Entry, EntryData, FLAG_STRIP_DEBUG, FLAG_STRIP_SOURCE};
 pub use contract::ContractError;

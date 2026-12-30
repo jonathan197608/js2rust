@@ -265,3 +265,55 @@ let out: i64 = ctx.with(|ctx| registry.call(&ctx, "dyn/a.js", "route", ()))?; //
 | 来源给了源码、编不过 | `CallError::Refill { name, error }`（当配置/代码问题告警，不要重试） |
 
 注意 `Refill` 是**独立分支**，不并进 `CallError::Js`：那是「脚本本身坏了」，不是运行时异常。
+
+## 失控脚本：单次调用的墙钟预算（默认 300 秒）
+
+QuickJS 有一道中断回调，本库把它当**墙钟预算**用：`install` 时挂上中断处理器，`call` /
+`call_async` / `eval` / `eval_async` 进门时写一个截止时刻，跑过就中断。
+
+```rust,ignore
+let registry = Registry::parse(JS2RUST_BUNDLE)?.with_timeout(Some(Duration::from_secs(300))); // 默认就是 300 秒
+let registry = registry.with_timeout(None);                                                   // 关掉
+```
+
+跑到预算外，结果是 `CallError::Timeout { script, function, limit }` —— **独立分支**，不并进
+`CallError::Js`：它不是脚本抛的异常，而是宿主主动掐断的，调用方该告警而不是重试。
+
+四条边界，必须知道：
+
+1. **只掐得动 JS 字节码**。宿主函数是 Rust 写的，中断处理器进不去；某个宿主函数自己卡住
+   （同步 IO、死锁），预算救不了 —— 那要靠宿主自己的超时。
+2. **预算按线程算，不按 `Registry` 算**。`Registry` 是跨线程共享的，把截止时刻放在它身上，
+   两个并发请求会互相改写对方的预算。运行期与中断处理器在同一条线程上，所以用
+   `thread_local` —— 这同时保证了「每请求一个新运行期」的形状下互不干扰。
+3. **中断之后这个运行期不再可信**（模块可能停在半求值）。生产形状是每请求一个新运行期，
+   丢掉即可；共用运行期的宿主必须自己丢弃它，别继续拿它跑别的请求。
+4. **`some(0)` 等同关闭**（`with_timeout` 会把它折成 `None`）。
+
+## 异步登记：编译不占 async worker
+
+编译一份动态脚本要新建一个 QuickJS 运行期（几十微秒起步，语料大的更久）。在 `async` 上下文里
+直接编，等于把一个 tokio worker 占住 —— 同线程上的其它请求陪着等。所以异步入口把编译挪到
+阻塞线程池：
+
+```rust,ignore
+dynamic.define_async(&registry, "dyn/a.js", source).await?;   // 编译在 spawn_blocking 里
+dynamic.define_hashed_async(&registry, source).await?;
+let out: i64 = ctx.async_with(async |ctx| registry.call_async(&ctx, "dyn/a.js", "route", ()).await).await?;
+```
+
+`call_async` 里的**自愈补编**也走这条路（`ensure_registered_async` → `refill_async`），
+所以淘汰后的一次异步调用同样不会卡住 worker。
+
+| 入口 | 适用 | 编译在哪 |
+| --- | --- | --- |
+| `define` / `refill` / `define_hashed` | 同步上下文 | 当前线程（本来就该阻塞） |
+| `define_async` / `refill_async` / `define_hashed_async` | `async` 上下文 | `spawn_blocking` 的线程 |
+| `call_async` 内部的补编 | 同上 | 同上 |
+
+需要一个 tokio 运行期（`spawn_blocking` 属于 tokio 的阻塞池）。这是 `js2rust-bridge` 的默认
+feature `tokio`；不要 tokio 的宿主可以 `default-features = false`，那几条异步入口就不存在
+（同步入口照旧，`call_async` 的补编退回在当前线程上编）。
+
+两道门的口径完全一致：`precheck`（单条体积 / 同名幂等 / 撞静态条目）与 `insert`（总预算 /
+并发查重 / LRU 淘汰）被同步与异步两条路共用，不存在「换了线程就少查一道」。
