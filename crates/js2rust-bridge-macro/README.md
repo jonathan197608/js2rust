@@ -21,6 +21,11 @@ let route = exports::routes_118_js::new(&registry);
 let out: R = route.r#route(&ctx, (payload,))?;
 ```
 
+结构名由**生成期**算好写进导出表（`脚本名<TAB>结构名<TAB>导出名…`），宏只照拼，
+所以两边不会各有一套清洗规则：ASCII 字母数字保留、其余连续一串折成一个 `_`
+（`routes/118.js` → `routes_118_js`），路径里带非 ASCII 字符时再追加一段 4 位摘要
+（`routes/63开始测试.js` → `routes_63_js_5c9b` 这类，中文名不靠撞号区分），数字开头补 `S`。
+
 `host = <路径>` 指向宿主的 `fn(&Ctx<'_>) -> Result<(), rquickjs::Error>`：宏知道**有哪几个**
 宿主函数（清单里的名字/参数个数），但**不知道它们的实现**（闭包、是否 `Async`、捕获的状态
 都在宿主手里），所以宏只负责调用时机与顺序，实现交给宿主那一个函数。

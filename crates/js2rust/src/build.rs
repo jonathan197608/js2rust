@@ -270,10 +270,13 @@ impl Options {
     }
 }
 
-/// 导出表文本：一行一个脚本（`脚本名<TAB>导出名,导出名,……`）。
+/// 导出表文本：一行一个脚本，三列 `脚本名<TAB>结构名<TAB>导出名,导出名,……`。
 ///
 /// 只登记**静态算得全**的脚本：`export *` 的文件整条不写（宏不给它生成包装；
 /// 运行期照样能按名字调，名字写错会得到 `MissingExport` 并列出真实键）。
+///
+/// 结构名由生成期算好（见 [`struct_name`]）：宏只是照着拼 `pub struct`，两边不会
+/// 各写一套清洗规则、也就不会各自漂移。
 pub fn exports_text(scan: &scan::Scan) -> String {
     let mut text = String::new();
     for unit in &scan.units {
@@ -282,10 +285,60 @@ pub fn exports_text(scan: &scan::Scan) -> String {
         }
         text.push_str(&unit.rel);
         text.push('\t');
+        text.push_str(&struct_name(&unit.rel));
+        text.push('\t');
         text.push_str(&unit.exports.join(","));
         text.push('\n');
     }
     text
+}
+
+/// 脚本路径 → Rust 结构名（`bridge!` 展开出的 `exports::<结构名>`）。
+///
+/// 规则，就三条：
+/// 1. ASCII 字母数字保留；其余字符（含 `/`、`.`、`-`、中文）**连续一串**换成一个 `_`
+///    —— `routes/118.js` → `routes_118_js`。所以「只差分隔符」的两个路径（`a-b.js` 与
+///    `a_b.js`）会落到同一个名字上，这种情况由宏按导出表顺序加序号去重（表序 = 扫描序，
+///    结果稳定可复现）；
+/// 2. 这条映射丢了信息（原文里有非 ASCII 字符）时，追加 `_` + 原文 FNV-1a 低 16 位的
+///    4 位十六进制 —— `routes/63开始测试.js` → `routes_63_js_9f3a`，中文名不靠撞号区分；
+/// 3. 数字开头补 `S`（Rust 标识符不能以数字开头），空串给 `Script`。
+///
+/// 结果只保证「同一个路径永远同名、不同路径极难同名」，最终去重（极端撞名加序号）
+/// 仍在宏里做——宏看得见整张表，生成期只看得见一个路径。
+pub fn struct_name(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len() + 6);
+    let mut gap = false;
+    let mut lossy = false;
+    for ch in rel.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if gap && !out.is_empty() {
+                out.push('_');
+            }
+            gap = false;
+            out.push(ch);
+        } else {
+            if !ch.is_ascii() {
+                lossy = true;
+            }
+            gap = true;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Script");
+    }
+    if lossy {
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in rel.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        out.push_str(&format!("_{:04x}", (hash >> 16) as u16));
+    }
+    if out.starts_with(|ch: char| ch.is_ascii_digit()) {
+        out.insert(0, 'S');
+    }
+    out
 }
 
 /// 向上找最近的带 `[workspace]` 的 `Cargo.toml`；找不到就用起点。
@@ -319,6 +372,43 @@ mod tests {
         )
         .expect("写配置");
         dir
+    }
+
+    #[test]
+    fn struct_name_is_readable_and_distinct() {
+        assert_eq!(struct_name("routes/118.js"), "routes_118_js");
+        assert_eq!(
+            struct_name("func/create_workbench531.js"),
+            "func_create_workbench531_js"
+        );
+        assert_eq!(
+            struct_name("63开始测试.js"),
+            "S63_js_5c9b",
+            "数字开头补 S，中文路径带摘要"
+        );
+        // 同一路径永远同名；两个中文名不能撞成一个（撞了就是编译期重复定义）
+        assert_eq!(struct_name("63开始测试.js"), struct_name("63开始测试.js"));
+        assert_ne!(struct_name("63开始测试.js"), struct_name("63反馈结果.js"));
+        // 只差分隔符的路径必然撞名（分隔符都折成 `_`），去重交给宏按表序加序号。
+        assert_eq!(struct_name("a-b.js"), struct_name("a_b.js"));
+        assert_eq!(struct_name(""), "Script");
+        assert!(struct_name("63开始测试.js").is_ascii());
+    }
+
+    #[test]
+    fn exports_text_carries_struct_name() {
+        let dir = scratch("exports");
+        std::fs::write(
+            dir.join("routes/a.js"),
+            "export function main(){ return 1; }\nexport const x = 2;\n",
+        )
+        .expect("写脚本");
+        let summary = Options::at(&dir, dir.join("out/js2rust_manifest.txt"))
+            .run()
+            .expect("跑");
+        let text = std::fs::read_to_string(&summary.exports_path).expect("读导出表");
+        assert_eq!(text, "routes/a.js\troutes_a_js\tmain,x\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -96,7 +96,7 @@ pub fn bridge(input: TokenStream) -> TokenStream {
     }
 
     match exports_table() {
-        Ok(table) => tokens.extend(wrappers(&table)),
+        Ok(rows) => tokens.extend(wrappers(&rows)),
         Err(message) => return syn_error(&message),
     }
 
@@ -132,8 +132,18 @@ impl Parse for Args {
     }
 }
 
-/// 导出表：`脚本名 → 导出名列表`（顺序 = build.rs 写的顺序）。
-fn exports_table() -> Result<BTreeMap<String, Vec<String>>, String> {
+/// 导出表一行：`脚本名<TAB>结构名<TAB>导出名,导出名,……`。
+///
+/// 结构名是生成期算好的（`js2rust::build::struct_name`）；老格式（只有两列，第二列是
+/// 导出名）照样认，名字就退回宏里那套简易清洗——只为了不让旧产物一升级就全红。
+struct Row {
+    script: String,
+    ident: String,
+    names: Vec<String>,
+}
+
+/// 读导出表（顺序 = build.rs 写的顺序）。
+fn exports_table() -> Result<Vec<Row>, String> {
     let out_dir = std::env::var("OUT_DIR")
         .map_err(|_| "读不到 OUT_DIR：bridge! 只能在有 build.rs 的 crate 里用".to_string())?;
     let path = std::path::Path::new(&out_dir).join("js2rust.exports.txt");
@@ -143,29 +153,48 @@ fn exports_table() -> Result<BTreeMap<String, Vec<String>>, String> {
             path.display()
         )
     })?;
-    let mut table = BTreeMap::new();
+    let mut rows = Vec::new();
     for line in text.lines() {
-        let Some((script, names)) = line.split_once('\t') else {
+        let mut columns = line.split('\t');
+        let (Some(script), Some(second)) = (columns.next(), columns.next()) else {
             continue;
         };
-        if script.is_empty() || names.is_empty() {
+        if script.is_empty() {
             continue;
         }
-        table.insert(
-            script.to_string(),
-            names.split(',').map(str::to_string).collect(),
-        );
+        let (ident, names) = match columns.next() {
+            Some(names) => (second.to_string(), names),
+            None => (sanitize(script), second),
+        };
+        if names.is_empty() {
+            continue;
+        }
+        rows.push(Row {
+            script: script.to_string(),
+            ident,
+            names: names.split(',').map(str::to_string).collect(),
+        });
     }
-    Ok(table)
+    Ok(rows)
 }
 
 /// 生成 `exports` 模块：一脚本一结构，一导出一方法。
-fn wrappers(table: &BTreeMap<String, Vec<String>>) -> proc_macro2::TokenStream {
+fn wrappers(rows: &[Row]) -> proc_macro2::TokenStream {
     let mut structs = Vec::new();
     let mut used: BTreeMap<String, usize> = BTreeMap::new();
-    let mut total = 0usize;
-    for (script, names) in table {
-        let mut base = sanitize(script);
+    for Row {
+        script,
+        ident,
+        names,
+    } in rows
+    {
+        // 生成期给的名字若不能当标识符（有人手工改过表、或老格式），退回简易清洗，
+        // 别让整棵编译树因为一个坏名字全红。
+        let mut base = if syn::parse_str::<Ident>(ident).is_ok() {
+            ident.clone()
+        } else {
+            sanitize(ident)
+        };
         // 两个脚本清洗后撞名（`a-b.js` 与 `a_b.js`）时加序号，别让 rustc 报重复定义。
         let seen = used.entry(base.clone()).or_insert(0);
         *seen += 1;
@@ -180,7 +209,6 @@ fn wrappers(table: &BTreeMap<String, Vec<String>>) -> proc_macro2::TokenStream {
                 continue;
             }
             let method = format_ident!("r#{}", name);
-            total += 1;
             methods.push(quote! {
                 /// 调这个名字的导出（名字由生成期导出表给出，拼错在编译期就报）。
                 pub fn #method<'js, R>(
@@ -212,8 +240,6 @@ fn wrappers(table: &BTreeMap<String, Vec<String>>) -> proc_macro2::TokenStream {
                 #(#methods)*
             }
         });
-        // 保留 doc 里用的 script 常量（上面那个 concat 需要字符串字面量，直接用 #script）
-        let _ = total;
     }
 
     quote! {

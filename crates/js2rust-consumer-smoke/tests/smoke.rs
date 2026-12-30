@@ -20,7 +20,11 @@ fn container_is_embedded_and_matches_its_reported_digest() {
     );
     assert_eq!(
         script_names().expect("解析容器"),
-        vec!["js/util.js".to_string(), "routes/hello.js".to_string()],
+        vec![
+            "js/util.js".to_string(),
+            "routes/63开始测试.js".to_string(),
+            "routes/hello.js".to_string(),
+        ],
         "路由与被 import 的库都要在容器里"
     );
 }
@@ -52,6 +56,18 @@ fn generated_wrapper_names_the_export_at_compile_time() {
         .with(|ctx| hello.r#main(&ctx, (3,)))
         .expect("按包装调 main");
     assert_eq!(out, 13);
+}
+
+/// 中文文件名的脚本：宏照样生成了包装（结构名带摘要、全 ASCII），这里按脚本名调，
+/// 证明「真语料那种 63开始测试.js 形状」能一路走到运行期。
+#[test]
+fn chinese_script_name_survives_the_whole_pipeline() {
+    let runtime = Runtime::new().expect("运行期");
+    let (registry, context) = boot(&runtime).expect("一句话启动");
+    let out: i64 = context
+        .with(|ctx| registry.call(&ctx, "routes/63开始测试.js", "main", ()))
+        .expect("调中文名脚本");
+    assert_eq!(out, 63);
 }
 
 #[test]
