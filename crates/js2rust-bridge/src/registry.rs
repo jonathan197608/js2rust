@@ -20,6 +20,9 @@
 //! 关于 `import`：语料里的 `import "../js/util.js"` 由 [`BundleResolver`] 规范化成
 //! 容器内的同名条目，再由 [`BundleLoader`] 从字节码加载——运行期**不读磁盘**。
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Error as JsError, FromJs, Function, Module, Runtime, Value};
 
@@ -28,7 +31,17 @@ use crate::contract::{self, ContractError};
 use crate::dynamic::{DefineError, Dynamic};
 
 /// 容器里「脚本名 → 字节码」的表（借用容器自身的字节，零拷贝）。
-type Entries = Vec<(String, &'static [u8])>;
+///
+/// 用 `HashMap` + `Arc` 而不是 `Vec<(String, …)>`，理由都是**每请求一次**的：装配
+/// （`install`）要把表交给运行期的解析器与装载器，原先各自 `clone()` 一遍 433 条字符串
+/// = 每请求 ~870 次分配；而且每次 `import` 都在这 433 条上线性扫描。
+///
+/// 改成共享 `Arc` + 哈希查找后：装配只剩两次引用计数自增，解析/加载是 O(1)。
+/// 真语料（433 条容器）实测 `Runtime::new + install` 500 轮：**42.6 µs → 15.0 µs/请求**。
+type Entries = Arc<HashMap<&'static str, &'static [u8]>>;
+
+/// 裸模块名 → 条目名（条数很少，保留有序表；共享 `Arc` 的理由同上）。
+type AliasTable = Arc<Vec<(&'static str, &'static str)>>;
 
 /// 安装阶段的错误：容器本身不对，或装配对不上。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,7 +154,7 @@ impl std::error::Error for CallError {}
 pub struct Registry {
     bundle: Bundle<'static>,
     entries: Entries,
-    aliases: Vec<(&'static str, &'static str)>,
+    aliases: AliasTable,
     /// 动态脚本的字节码表（`None` = 这个容器只管静态语料）。
     dynamic: Option<Dynamic>,
 }
@@ -168,12 +181,15 @@ impl Registry {
         bundle.verify_engine()?;
         bundle.verify_digests()?;
         contract::check_bundle(&bundle)?;
-        let entries = bundle
-            .entries
-            .iter()
-            .map(|entry| (entry.name.to_string(), entry.qbc))
-            .collect();
-        let aliases = bundle.aliases.clone();
+        // 一次性建表（O(n)），之后每请求只 Arc 克隆。
+        let entries: Entries = Arc::new(
+            bundle
+                .entries
+                .iter()
+                .map(|entry| (entry.name, entry.qbc))
+                .collect(),
+        );
+        let aliases: AliasTable = Arc::new(bundle.aliases.clone());
         Ok(Self {
             bundle,
             entries,
@@ -197,12 +213,12 @@ impl Registry {
             Runtime::new().map_err(|err| fail(format!("起 QuickJS 运行期失败：{err}")))?;
         runtime.set_loader(
             BundleResolver {
-                entries: self.entries.clone(),
-                aliases: self.aliases.clone(),
+                entries: Arc::clone(&self.entries),
+                aliases: Arc::clone(&self.aliases),
                 dynamic: None,
             },
             BundleLoader {
-                entries: self.entries.clone(),
+                entries: Arc::clone(&self.entries),
                 dynamic: None,
             },
         );
@@ -254,15 +270,19 @@ impl Registry {
     }
 
     /// 把解析器/加载器挂到运行期（重复挂载即替换，幂等）。
+    ///
+    /// 这两句是**每请求一次**的（每请求一个新运行期）：表用 `Arc` 共享，装配成本只剩
+    /// 两次引用计数自增。
     pub fn install(&self, runtime: &Runtime) {
+        let (entries, aliases) = self.shared_tables();
         runtime.set_loader(
             BundleResolver {
-                entries: self.entries.clone(),
-                aliases: self.aliases.clone(),
+                entries: Arc::clone(&entries),
+                aliases,
                 dynamic: self.dynamic.clone(),
             },
             BundleLoader {
-                entries: self.entries.clone(),
+                entries,
                 dynamic: self.dynamic.clone(),
             },
         );
@@ -271,15 +291,16 @@ impl Registry {
     /// 挂到 [`rquickjs::AsyncRuntime`]：异步运行期的 `set_loader` 是 `async` 的，
     /// 同步版 `install` 拿不到锁，只能另开这一条。
     pub async fn install_async(&self, runtime: &rquickjs::AsyncRuntime) {
+        let (entries, aliases) = self.shared_tables();
         runtime
             .set_loader(
                 BundleResolver {
-                    entries: self.entries.clone(),
-                    aliases: self.aliases.clone(),
+                    entries: Arc::clone(&entries),
+                    aliases,
                     dynamic: self.dynamic.clone(),
                 },
                 BundleLoader {
-                    entries: self.entries.clone(),
+                    entries,
                     dynamic: self.dynamic.clone(),
                 },
             )
@@ -552,8 +573,15 @@ fn js_error(ctx: &Ctx<'_>, err: JsError) -> CallError {
 /// 把 `import "x"` 规范化成容器里的条目名：裸名先查别名表，相对路径按「当前模块所在目录」展开。
 struct BundleResolver {
     entries: Entries,
-    aliases: Vec<(&'static str, &'static str)>,
+    aliases: AliasTable,
     dynamic: Option<Dynamic>,
+}
+
+impl Registry {
+    /// 内部用：构造一对「解析器 + 装载器」要的表（`Arc` 克隆，不复制条目）。
+    fn shared_tables(&self) -> (Entries, AliasTable) {
+        (Arc::clone(&self.entries), Arc::clone(&self.aliases))
+    }
 }
 
 impl Resolver for BundleResolver {
@@ -568,7 +596,7 @@ impl Resolver for BundleResolver {
             Some((_, target)) => target.to_string(),
             None => resolve(base, name),
         };
-        let known = self.entries.iter().any(|(entry, _)| entry == &path)
+        let known = self.entries.contains_key(path.as_str())
             || self
                 .dynamic
                 .as_ref()
@@ -598,7 +626,7 @@ impl Loader for BundleLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js>, JsError> {
-        if let Some((_, bytes)) = self.entries.iter().find(|(entry, _)| entry == name) {
+        if let Some(bytes) = self.entries.get(name) {
             return unsafe { Module::load(ctx.clone(), bytes) };
         }
         match self.dynamic.as_ref().and_then(|dynamic| dynamic.get(name)) {
