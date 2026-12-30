@@ -208,6 +208,13 @@ fn wrappers(rows: &[Row]) -> proc_macro2::TokenStream {
             if !is_rust_ident(name) {
                 continue;
             }
+            // `new` 是生成结构体的构造函数名（`Self::new(&Registry)`），同名方法会撞成
+            // E0592。`export function new(){}` 本身是语法错误（`new` 是保留字），只有
+            // `export { f as new }` 这种别名导出才可能撞上——真撞上时按名字调
+            // `Registry::call` 即可，这里不生成方法、也不报错。
+            if name == "new" {
+                continue;
+            }
             let method = format_ident!("r#{}", name);
             methods.push(quote! {
                 /// 调这个名字的导出（名字由生成期导出表给出，拼错在编译期就报）。

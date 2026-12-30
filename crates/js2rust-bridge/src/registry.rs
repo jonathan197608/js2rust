@@ -327,10 +327,12 @@ impl Registry {
     /// 前提是它 `await` 的东西都能同步出结果（同步宿主函数就是这种）。
     /// 宿主函数本身是 `async`（`Func::new(ctx, Async(f))`）时别用这个，用 [`Self::call_async`]。
     ///
-    /// **同一个运行期里，同一脚本的模块体只求值一次**（走模块表缓存，实测钉在
-    /// `module_body_runs_once_per_runtime`）：模块级状态**跨调用保留**。
-    /// 想每次调用都从干净状态开始，就给每次调用新建运行期（旧宿主就是每请求一个运行期，
-    /// 那种形态下语义完全不变）。
+    /// **颗粒是上下文，不是运行期**（实测钉在 `module_state_is_per_context`）：同一个
+    /// 上下文里，同一脚本的模块体只求值一次、模块级状态跨 `call` 保留；换一个上下文
+    /// （哪怕还挂在同一个运行期上）就重新求值、从干净状态开始。
+    ///
+    /// 所以「运行期常驻 + 每请求新建上下文」是安全的形状，「共用上下文」不安全
+    /// （模块级状态与请求级 `task_local` 都会串到别的请求上）。
     ///
     /// [`Promise::finish`]: rquickjs::Promise::finish
     pub fn call<'js, A, R>(
@@ -399,9 +401,9 @@ impl Registry {
         into_namespace(script, value)
     }
 
-    /// 加载 + 求值 + 取命名空间（**同步版**）。走 [`Module::import`]，因此模块**按名字进
-    /// 运行期的模块表**：同一个运行期里重复调用不会重复求值模块体（实测钉在
-    /// `module_body_runs_once_per_runtime`）。想每次调用都是干净状态，就用新的运行期。
+    /// 加载 + 求值 + 取命名空间（**同步版**）。走 [`Module::import`]，模块按名字进**上下文**
+    /// 的模块表：同一个上下文里重复调用不会重复求值模块体（实测钉在
+    /// `module_state_is_per_context`）。要干净状态就给每次调用新建上下文。
     fn namespace<'js>(
         &self,
         ctx: &Ctx<'js>,

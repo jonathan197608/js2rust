@@ -103,3 +103,18 @@ fn concurrent_define_registers_every_script() {
         .expect("调动态脚本");
     assert_eq!(out, 34);
 }
+
+/// 同一个运行期上重复 `install` 不能把装载器搞坏：业务侧很容易在建好运行期之后
+/// 又走一遍初始化路径。契约是「后一次覆盖前一次」，import 照旧可用。
+#[test]
+fn install_twice_on_same_runtime_keeps_working() {
+    let registry = shared_registry(Dynamic::new());
+    let runtime = rquickjs::Runtime::new().expect("运行期");
+    registry.install(&runtime);
+    registry.install(&runtime);
+    let context = rquickjs::Context::full(&runtime).expect("上下文");
+    let out: u64 = context
+        .with(|ctx| registry.call(&ctx, "js/util.js", "double", (21u64,)))
+        .expect("装两遍之后 import 仍然可用");
+    assert_eq!(out, 42);
+}

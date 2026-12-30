@@ -195,15 +195,17 @@ fn thrown_non_error_value_keeps_its_text() {
         }
     });
 }
-/// 实测钉住的语义：**每次 `call` 都重新加载并重新求值该脚本的模块体**，
-/// 上游 `let n = 0` 这类模块级状态**不跨调用保留**（两次 `bump()` 都返回 1）。
+/// 实测钉住的语义（两条，缺一不可）：
 ///
-/// 这与宿主原来的行为一致（旧宿主每个请求都重新求值一次源码），也是更安全的一侧：
-/// 状态不会从一个请求漏到下一个请求。想跨调用共享状态，请放到宿主侧（Rust）里。
-/// 走 `Module::import` 后，模块按名字进运行期的模块表：**同一运行期只求值一次**。
-/// 要每次调用都从干净状态开始，就给每次调用新建运行期（旧宿主就是每请求一个）。
+/// 1. **同一个上下文**里，同一脚本的模块体只求值一次 —— 模块级 `let n = 0` 跨 `call`
+///    保留，两次 `bump()` 返回 1、2；
+/// 2. **换一个上下文**（哪怕还挂在同一个运行期上），模块体重新求值 —— 新上下文第一次
+///    `bump()` 又回到 1。
+///
+/// 第 2 条是关键：业务侧「运行期常驻 + 每请求新建上下文」是安全的（状态不串请求），
+/// 而「共用上下文」不安全。想跨调用共享状态，放到宿主侧（Rust）里。
 #[test]
-fn module_body_runs_once_per_runtime() {
+fn module_state_is_per_context() {
     let sources = vec![(
         "js/counter.js".to_string(),
         "let n = 0;\nexport function bump(){ return ++n; }\n".to_string(),
@@ -233,7 +235,15 @@ fn module_body_runs_once_per_runtime() {
         assert_eq!(first, 1);
         assert_eq!(
             second, 2,
-            "模块体只求值一次：模块级状态跨调用保留（{first} / {second}）"
+            "同一上下文里模块体只求值一次：模块级状态跨调用保留（{first} / {second}）"
         );
+    });
+
+    let fresh = rquickjs::Context::full(&runtime).expect("新上下文");
+    fresh.with(|ctx| {
+        let first: i64 = registry
+            .call(&ctx, "js/counter.js", "bump", ())
+            .expect("新上下文第一次");
+        assert_eq!(first, 1, "新上下文必须从干净的模块状态开始，实际 {first}");
     });
 }

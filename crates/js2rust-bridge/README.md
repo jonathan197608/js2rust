@@ -12,8 +12,9 @@ let out: String = registry.call(&ctx, "routes/118.js", "route", (payload,))?;
 - `registry`：`install()` / `install_with()` + `call()`（同步 `Runtime`），`install_async()` /
   `call_async()`（`AsyncRuntime`，宿主函数里有 `Async(f)` 时只能走这条）；
   `Registry::parse` 可离线解析容器，`Registry::exports(script)` 取容器里登记的导出名。
-- **模块体在同一运行期只求值一次**（`Module::import` 走运行期模块表）：后续调用只剩函数调用
-  本身，实测 105 KB 字节码 0.002 ms/次；要每次干净状态就每次新建运行期。
+- **模块体的颗粒是上下文**（`Module::import` 走上下文的模块表）：同一上下文里只求值一次，
+  后续调用只剩函数调用本身（105 KB 字节码 0.002 ms/次）；换上下文就重新求值。
+  生产形状是「运行期常驻 + 每请求新建上下文」，实测整链 0.58 ms/次（arm64）。
 - `install_with` 的顺序不能调换：`set_loader` 必须在建 `Context` **之前**（`Runtime` 被
   `Context` 借住后再挂 loader 会 `RefCell already borrowed`），宿主函数必须赶在任何模块求值之前。
 - `bundle`：`.jshb` 读写与自校验（`write` / `Bundle::parse` / `verify_digests` / `verify_engine`），

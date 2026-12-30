@@ -87,9 +87,10 @@ let out: i64 = hello.r#main(&ctx, (3,))?;
 宿主函数是 `Async(f)`（真 IO 的形状）时必须换另一条路：`install_async(&async_runtime, _)`
 + `call_async(...)`，两条路不能混搭（详见 [`docs/BYTECODE.md`](docs/BYTECODE.md)）。
 
-同一运行期里，同一脚本的模块体**只求值一次**（走运行期模块表），后续调用只剩函数调用本身：
-真语料 105 KB 字节码下 0.002 ms/次，旧实现（每调 `load`+`eval`）0.349 ms/次，每次新建运行期
-10 ms/次。量尺是 `cargo run --release -p js2rust-bridge --example load_cost`。
+同一上下文里，同一脚本的模块体**只求值一次**（走上下文的模块表），后续调用只剩函数调用本身：
+真语料 105 KB 字节码下 0.002 ms/次，旧实现（每调 `load`+`eval`）0.349 ms/次；生产形状
+（新运行期 + 新上下文 + 加载求值）在 arm64 上是 0.64 ms/次，其中绝大头是 `Context::full`
+的固定开销。量尺是 `cargo run --release -p js2rust-bridge --example load_cost`。
 
 `install()` 与 `call()` 都不做类型投影：参数走 `IntoArgs`、返回走 `FromJs`，宿主函数是
 消费方自己注册的全局。错误分装配类（容器坏 / 名字不存在 / 指纹不符，启动期就该发现）
