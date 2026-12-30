@@ -54,6 +54,20 @@ pub fn build(config: &Config, scan: &Scan) -> Result<Built, String> {
         ));
     }
 
+    // 重名先自检：装载表按名字建索引，两条同名条目里后一条会静默盖掉前一条，
+    // 而导出表（`export_table` 也是 HashMap）会跟着一起错乱。这里当场拦住。
+    {
+        let mut seen = std::collections::HashSet::with_capacity(sources.len());
+        for (name, _) in &sources {
+            if !seen.insert(name.as_str()) {
+                return Err(format!(
+                    "语料里有两个脚本同名 {name}（[corpus] 的 glob 是否重叠了？比如同时列了 `.` 和 `js`）\
+                     ——同名条目在装载表里会互相遮蔽"
+                ));
+            }
+        }
+    }
+
     // 别名表先自检：指向的脚本必须真在语料里，否则运行期会变成「解析不到的模块」。
     let aliases = config.aliases();
     for (name, target) in &aliases {

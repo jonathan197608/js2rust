@@ -91,6 +91,8 @@ pub enum BundleError {
         remaining: usize,
         per_item: usize,
     },
+    /// 同一个脚本名出现两次：后面那条会把前面那条静默遮蔽掉，必须拒绝。
+    DuplicateName(String),
 }
 
 impl std::fmt::Display for BundleError {
@@ -129,6 +131,11 @@ impl std::fmt::Display for BundleError {
                 *remaining / (*per_item).max(1)
             ),
             BundleError::Trailing(n) => write!(f, "容器尾部多出 {n} 字节"),
+            BundleError::DuplicateName(name) => write!(
+                f,
+                "容器里 {name} 出现了两次（生成期两个语料根给出了同一个脚本名？）——\
+                 装载表按名字建索引，后一条会静默遮蔽前一条"
+            ),
         }
     }
 }
@@ -231,6 +238,14 @@ impl<'a> Bundle<'a> {
         }
         if cursor.at != bytes.len() {
             return Err(BundleError::Trailing(bytes.len() - cursor.at));
+        }
+        // 重名条目必须当场拒：`Registry` 把条目建成 `名字 → 字节码` 的表，重名会静默
+        // 让后一条盖掉前一条；而导出表来自扫描结果，两份名单还会互相打架。
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        for entry in &entries {
+            if !seen.insert(entry.name) {
+                return Err(BundleError::DuplicateName(entry.name.to_string()));
+            }
         }
         Ok(Bundle {
             fmt,
@@ -364,6 +379,23 @@ mod tests {
                 exports: vec![],
             },
         ]
+    }
+
+    #[test]
+    fn duplicate_entry_names_are_rejected() {
+        // 生成期两个语料根给出同一个脚本名时，装载表会静默让后一条盖掉前一条；
+        // 而导出表来自扫描结果，两份名单还会互相打架 —— 所以在解析处就拒。
+        let mut entries = sample();
+        entries.push(EntryData {
+            name: "routes/demo".to_string(),
+            qbc: vec![7, 7, 7],
+            exports: vec![],
+        });
+        let bytes = write(&entries, 0);
+        match Bundle::parse(&bytes) {
+            Err(BundleError::DuplicateName(name)) => assert_eq!(name, "routes/demo"),
+            other => panic!("该报重名，实际 {other:?}"),
+        }
     }
 
     #[test]
