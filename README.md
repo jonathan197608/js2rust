@@ -9,7 +9,7 @@ AIGC:
   ReservedCode2: '82577e1d-5b5f-49e3-8d10-1b6957f8ed3d'
 ---
 
-# js2rust — 0.20.x（当前 0.20.5）
+# js2rust — 0.21（当前 0.21.0）
 
 > **与 0.5.x 语义断裂。** 0.5.x 是「把 JS 全量翻译成 Rust」的翻译器，全部版本已 yank；
 > 0.20 起只做两件事：**编译期静态检查** + **运行期内嵌 QuickJS 字节码**。
@@ -48,11 +48,11 @@ Rust 宿主里）、风险高（语义细节要一一对齐，换引擎会把跑
 ```toml
 # Cargo.toml
 [build-dependencies]
-js2rust = "0.20.5"
+js2rust = "0.21"
 
 [dependencies]
-js2rust-bridge = "0.20.5"
-js2rust-bridge-macro = "0.20.5"
+js2rust-bridge = "0.21"
+js2rust-bridge-macro = "0.21"
 ```
 
 ```rust
@@ -177,7 +177,8 @@ G3 定档 `error`，只判一条：`+` 或 `${…}` 拼出来的 SQL 即不合�
   一行 `build.rs` + 一行 `bridge!()`，`crates/js2rust-consumer-smoke` 就是这姿势的活文档。
 
 注：0.20.0 发布时运行期与 G2 尚未接线；`install()`/`call()` 从 0.20.1 起、G2 从 0.20.2 起、
-宿主声明从 0.20.3 起、异步运行期从 0.20.4 起、`[alias]` 与容器 fmt 2 从 0.20.5 起提供。
+宿主声明从 0.20.3 起、异步运行期从 0.20.4 起、`[alias]` 与容器 fmt 2 从 0.20.5 起提供；
+**0.21.0 是收敛后的首个正式发布版本，0.20.x 全部 yank。**
 
 ## License
 
