@@ -186,7 +186,8 @@ fn tracked_files(root: &Path) -> Option<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z"])
+        // `-c core.quotepath=false`：别让 git 给非 ASCII 路径套引号+转义，否则路径比对全错。
+        .args(["-c", "core.quotepath=false", "ls-files", "-z"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -207,6 +208,8 @@ fn history_paths(root: &Path) -> Option<Vec<String>> {
         .arg("-C")
         .arg(root)
         .args([
+            "-c",
+            "core.quotepath=false",
             "log",
             "--all",
             "--pretty=format:",

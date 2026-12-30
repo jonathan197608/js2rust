@@ -67,13 +67,16 @@ jobs:
       - name: 索引里没有业务语料
         run: |
           set -euo pipefail
-          bad=$(git ls-files '*.js' | grep -v -E '^(examples/|crates/[^/]+/tests/)' || true)
+          # `-c core.quotepath=false`：默认 git 会把非 ASCII 路径套引号并转义
+          # （"crates/…/63\345\274\200…"），allowlist 的正则就对不上了，会误判成「业务语料入库」。
+          bad=$(git -c core.quotepath=false ls-files '*.js' \
+            | grep -v -E '^(examples/|crates/[^/]+/tests/)' || true)
           if [ -n "$bad" ]; then
             echo "以下 .js 不许入库："
             echo "$bad"
             exit 1
           fi
-          if git ls-files | grep -q -E '(^|/)(data\.zip|znpt_graphql/)'; then
+          if git -c core.quotepath=false ls-files | grep -q -E '(^|/)(data\.zip|znpt_graphql/)'; then
             echo "索引里出现业务语料文件（data.zip / znpt_graphql/）"
             exit 1
           fi
