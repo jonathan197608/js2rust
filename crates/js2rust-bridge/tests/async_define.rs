@@ -1,3 +1,8 @@
+// 这一整个文件都依赖 `tokio` feature（`define_async` / `refill_async` 在 feature 关掉时
+// 不存在）。没有这行的话，`cargo test --no-default-features` 连编都编不过——而「关掉
+// tokio」正是非 tokio 宿主走的路，那条路也得能自测。
+#![cfg(feature = "tokio")]
+
 //! 异步登记的验收：编译挪到阻塞线程池，语义与同步版一致。
 //!
 //! 三条：

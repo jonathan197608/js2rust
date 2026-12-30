@@ -39,6 +39,11 @@ jobs:
       - name: 单测
         run: cargo test --workspace --all-targets
 
+      # 关掉 tokio（= 非 tokio 宿主走的的那条路）也得能编能测：这条曾经是空的，
+      # 结果 async 测试让 `--no-default-features` 连编译都过不去。
+      - name: 单测（关 tokio feature）
+        run: cargo test -p js2rust-bridge --no-default-features --all-targets
+
       - name: 脱敏样例体检（examples 语料）
         run: cargo run -p cargo-js2rust -- check --config examples/js2rust.toml
 

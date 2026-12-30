@@ -68,6 +68,8 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --all-targets
+          # tag 打在没跑过 CI 的提交上时，这条也得覆盖「关 tokio feature」那一档
+          cargo test -p js2rust-bridge --no-default-features --all-targets
           cargo run -p cargo-js2rust -- check --config examples/js2rust.toml
           cargo run -p js2rust-audit
 
