@@ -152,7 +152,10 @@ impl std::error::Error for CallError {}
 /// 第一次 `eval` 之后才装就晚了（import 已经解析失败过）。
 #[derive(Debug, Clone)]
 pub struct Registry {
-    bundle: Bundle<'static>,
+    /// 容器本体也 `Arc` 包起来：`Registry: Clone` 是公开能力，若每次 clone 都复制
+    /// 433 条的 `Entry`（含导出名 `Vec<String>`），一次「顺手 clone」就是几百次分配。
+    /// 包装后 clone 只多一次引用计数。
+    bundle: Arc<Bundle<'static>>,
     entries: Entries,
     aliases: AliasTable,
     /// 动态脚本的字节码表（`None` = 这个容器只管静态语料）。
@@ -191,7 +194,7 @@ impl Registry {
         );
         let aliases: AliasTable = Arc::new(bundle.aliases.clone());
         Ok(Self {
-            bundle,
+            bundle: Arc::new(bundle),
             entries,
             aliases,
             dynamic,
@@ -626,6 +629,13 @@ impl Loader for BundleLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js>, JsError> {
+        // SAFETY（两处 `Module::load` 同理）：`unsafe` 是 rquickjs 的接口约定——它无法
+        // 证明「这段字节真是一份 QuickJS 字节码」，只能由调用方保证。这里的三条保证：
+        // ① 静态条目来自容器，`Registry::parse` 已验 magic/格式/引擎指纹/逐条 sha256；
+        // ② 动态条目来自本进程 `Module::write` 的产物，只存在内存里、不经磁盘；
+        // ③ 两者都不来自外部输入，且引擎指纹与当前引擎一致（不一致在装配阶段就失败）。
+        // 传错字节的后果不是 UB 而是引擎侧报错（QuickJS 会拒读非法字节码），但这不是
+        // 放松这里的理由：契约仍然是「调用方保证」。
         if let Some(bytes) = self.entries.get(name) {
             return unsafe { Module::load(ctx.clone(), bytes) };
         }
