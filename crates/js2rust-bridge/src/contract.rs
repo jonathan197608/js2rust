@@ -45,15 +45,16 @@ impl std::error::Error for ContractError {}
 
 /// 校验容器自身：条目名字非空、不重复；别名非空、不重复、指向真实条目。
 pub fn check_bundle(bundle: &Bundle<'_>) -> Result<(), ContractError> {
-    let mut seen = Vec::with_capacity(bundle.entries.len());
+    // 重名在 `Bundle::parse` 已经拒过（`BundleError::DuplicateName`）；这里再查一遍是给
+    // 直接构造 `Bundle` 的调用方兜底，顺手用 `HashSet` 把 O(n²) 的字符串比较去掉。
+    let mut seen = std::collections::HashSet::with_capacity(bundle.entries.len());
     for entry in &bundle.entries {
         if entry.name.trim().is_empty() {
             return Err(ContractError::EmptyName);
         }
-        if seen.contains(&entry.name) {
+        if !seen.insert(entry.name) {
             return Err(ContractError::DuplicateEntry(entry.name.to_string()));
         }
-        seen.push(entry.name);
     }
     let mut aliases: Vec<&str> = Vec::with_capacity(bundle.aliases.len());
     for (name, target) in &bundle.aliases {

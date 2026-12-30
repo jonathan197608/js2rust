@@ -17,8 +17,8 @@
 //! （它们本身就是 rquickjs 的 `Function`），本 crate 再包一层只会把调用语义重写一遍。
 //! 本 crate 负责的是**取哪段字节码、装到哪、算什么**这三件宿主不必重复的事。
 //!
-//! 关于 `import`：语料里的 `import "../js/util.js"` 由 [`BundleResolver`] 规范化成
-//! 容器内的同名条目，再由 [`BundleLoader`] 从字节码加载——运行期**不读磁盘**。
+//! 关于 `import`：语料里的 `import "../js/util.js"` 由 `BundleResolver` 规范化成
+//! 容器内的同名条目，再由 `BundleLoader` 从字节码加载——运行期**不读磁盘**。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -417,7 +417,7 @@ impl Registry {
     ///
     /// 给 `AsyncRuntime` / `AsyncContext` 这条路上的宿主用：宿主函数是 `async`
     /// （真的 IO、`graphql` 转发、定时器）时，promise 只能交给执行器 poll，
-    /// 同步的 [`Promise::finish`] 会直接回 `WouldBlock`。
+    /// 同步的 `rquickjs::Promise::finish` 会直接回 `WouldBlock`。
     ///
     /// 用法（在 `AsyncContext::async_with` 里）：
     ///

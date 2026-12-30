@@ -334,8 +334,8 @@ impl Dynamic {
     /// - 其余门与 [`Self::define`] 完全相同（撞静态条目拒、编不过当场报、单条体积上限），
     ///   所以「自愈」不会绕开任何校验。
     /// - 自愈撞上**并发抢同一个名字**（别人也在补编）时按「已就位」处理，不报错——
-    ///   这是 [`Self::define`] 独占语义在自愈路径上的唯一放宽处（见
-    ///   [`crate::Registry::ensure_registered`]）。
+    ///   这是 [`Self::define`] 独占语义在自愈路径上的唯一放宽处（自愈入口是
+    ///   `Registry::ensure_registered`，库里私有）。
     pub fn set_source_provider(
         &self,
         provider: impl Fn(&str) -> Option<String> + Send + Sync + 'static,

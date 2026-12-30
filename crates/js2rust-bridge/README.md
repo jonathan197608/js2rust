@@ -15,7 +15,12 @@ let out: String = registry.call(&ctx, "routes/118.js", "route", (payload,))?;
 - **单次调用有墙钟预算**（默认 300 秒，`with_timeout(..)` 改，`None` 关）：跑过就中断，
   报 `CallError::Timeout`（独立分支，不是 `Js`）。只掐得动 JS 字节码，宿主函数卡住救不了。
 - 异步登记用 `define_async` / `refill_async`：编译走 `spawn_blocking`，不占 async worker
-  （默认 feature `tokio`；关掉后只剩同步入口）。
+  （默认 feature `tokio`；关掉后只剩同步入口）。没有 tokio 运行期时不 panic，退回当前线程编译。
+- **动态脚本三条口径**：身份＝内容哈希（`define_hashed` 给 `dyn/<sha256 前16位>.js`）；
+  字节码与源码同生命周期（来源回 `None` 即整体失效，不救活）；**运行期独占**——同名再登记
+  （含并发抢名）报 `DefineError::AlreadyRegistered`，不静默当成功。
+- 预算只覆盖「JS 字节码正在执行」的时间：同步 `await` 不会挂（`CallError::Pending`），
+  异步 `await` 一个永不 resolve 的 promise 属「宿主在等」，靠调用方超时兜。
 - **模块体的颗粒是上下文**（`Module::import` 走上下文的模块表）：同一上下文里只求值一次，
   后续调用只剩函数调用本身（105 KB 字节码 0.002 ms/次）；换上下文就重新求值。
   生产形状是「运行期常驻 + 每请求新建上下文」，实测整链 0.58 ms/次（arm64）。
