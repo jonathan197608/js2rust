@@ -48,10 +48,35 @@ pub(crate) fn describe_static(err: JsError) -> String {
     err.to_string()
 }
 
-/// 渲染一个 [`JsError`]；`Exception` 走 [`caught`]，其余走 `Display`。
+/// 渲染一个 [`JsError`]；`Exception` 走 [`caught`]，几类**常见且业务会天天撞到**的
+/// 转换/参数错误换成中文（原文只有 rquickjs 的英文 + Rust 内部类型名，比如宿主问 `i64`
+/// 却看到 `f64`，读起来像引擎 bug），其余仍走 `Display`。
 pub(crate) fn describe(ctx: &Ctx<'_>, err: JsError) -> String {
+    // rquickjs 的 `Error` 是 `#[non_exhaustive]`，只能列已知的 + `other` 兜底。
+    let with_note = |base: String, note: Option<String>| match note {
+        Some(note) if !note.is_empty() => format!("{base}（{note}）"),
+        _ => base,
+    };
     match err {
         JsError::Exception => caught(ctx).unwrap_or_else(|| "JS 异常".to_string()),
+        // 返回值转不成宿主想要的 Rust 类型：最常见的一类（脚本没 return、return 了对象、
+        // 宿主写了 `i64` 而脚本给的字符串……）。`to` 是 rquickjs 的 Rust 侧类型名。
+        JsError::FromJs { from, to, message } => with_note(
+            format!("脚本返回值读不出来：脚本给了 {from}，宿主按 {to} 接"),
+            message,
+        ),
+        // 宿主传的 Rust 值转不成 JS 值。
+        JsError::IntoJs { from, to, message } => {
+            with_note(format!("参数传不进脚本：{from} 转不成 JS 的 {to}"), message)
+        }
+        JsError::MissingArgs { expected, given } => {
+            format!("参数个数不对：宿主函数要 {expected} 个，实际只给了 {given} 个")
+        }
+        JsError::TooManyArgs { expected, given } => {
+            format!("参数个数不对：宿主函数要 {expected} 个，实际给了 {given} 个")
+        }
+        JsError::Allocation => "内存不足（QuickJS 分配失败）".to_string(),
+        JsError::WouldBlock => "脚本没能同步跑完（promise 未完成：该走异步入口）".to_string(),
         other => other.to_string(),
     }
 }
@@ -85,6 +110,40 @@ mod tests {
             let text = describe(&ctx, err);
             assert!(text.contains("字段缺失"), "{text}");
             assert!(text.starts_with("JS 异常："), "{text}");
+        });
+    }
+
+    #[test]
+    fn return_type_mismatch_is_said_in_plain_words() {
+        // 宿主按 `i64` 接，脚本给的是对象：消息必须说清「脚本给了什么、宿主按什么接」，
+        // 不能把 rquickjs 的英文原文直接抛给业务。
+        let runtime = Runtime::new().expect("运行期");
+        let context = Context::full(&runtime).expect("上下文");
+        context.with(|ctx| {
+            let err = ctx.eval::<i64, _>("({ a: 1 })").expect_err("必须失败");
+            let text = describe(&ctx, err);
+            assert!(text.starts_with("脚本返回值读不出来："), "{text}");
+            assert!(text.contains("object"), "要带上脚本给的类型：{text}");
+        });
+    }
+
+    #[test]
+    fn argument_count_mismatch_is_said_in_plain_words() {
+        // JS 自己不查参数个数，这类错误来自宿主函数那侧（rquickjs 的 `MissingArgs`）。
+        // 这里直接构造，只验消息文本。
+        let runtime = Runtime::new().expect("运行期");
+        let context = Context::full(&runtime).expect("上下文");
+        context.with(|ctx| {
+            let text = describe(
+                &ctx,
+                JsError::MissingArgs {
+                    expected: 2,
+                    given: 1,
+                },
+            );
+            assert!(text.contains("参数个数不对"), "{text}");
+            assert!(text.contains('2') && text.contains('1'), "{text}");
+            assert!(!text.contains("MissingArgs"), "别把变体名漏出来：{text}");
         });
     }
 
