@@ -305,6 +305,10 @@ let registry = registry.with_timeout(None);                                     
 5. **JS 吞不掉预算**。实测 `try { while(true){} } catch(e){}`、`finally { return 7 }`、
    catch 里接着死循环三种写法，都在预算到点时返回 `Timeout` —— QuickJS 的中断异常不可被
    JS 捕获。回归在 `tests/timeout.rs::js_cannot_swallow_the_interrupt`。
+6. **预算只覆盖「JS 字节码正在执行」的时间**。`await` 一个永远不 resolve 的 promise 时，
+   没有 JS 在执行、也没有任何唤醒，中断处理器无从触发 —— 那是「宿主在等」，和宿主函数
+   自己卡住同类，得靠调用方自己的超时（连接级/请求级）。同步路径不受影响：`promise.finish()`
+   当场返回 `CallError::Pending`，不会挂。
 
 ## 异步登记：编译不占 async worker
 
