@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use js2rust_bridge::bundle::{self, EntryData};
-use js2rust_bridge::dynamic::Dynamic;
+use js2rust_bridge::dynamic::{DefineError, Dynamic};
 use js2rust_bridge::{CallError, Registry};
 
 /// 一个只有静态库 `js/util.js` 的空容器 + 挂好的动态表。
@@ -146,4 +146,77 @@ fn static_entries_never_go_through_the_provider() {
         .with(|ctx| registry.call(&ctx, "js/util.js", "double", (21,)))
         .expect("静态条目照常调");
     assert_eq!(out, 42);
+}
+
+/// 三条存储口径的端到端钉法（2026-12-30 定档）：
+/// 1. 表按内容哈希 → 同源同名、改一个字换名；
+/// 2. 字节码连源码一起过期 → 来源回 `None` 就是 `MissingScript`，不救活；
+/// 3. 独占、不允许重新登记 → 并发抢同一个名字只有一个成功，另一个拿 `AlreadyRegistered`。
+#[test]
+fn content_hash_identity_and_exclusive_registration() {
+    let dynamic = Dynamic::new();
+    let registry = registry_with(dynamic.clone());
+    let source = "export function route(){ return 7; }\n";
+
+    // 1) 内容哈希就是名字；同一份内容第二次登记报独占冲突，不静默当成功。
+    let name = dynamic.define_hashed(&registry, source).expect("首次登记");
+    assert!(name.starts_with("dyn/") && name.ends_with(".js"));
+    assert_eq!(
+        dynamic.define_hashed(&registry, source),
+        Err(DefineError::AlreadyRegistered { name: name.clone() })
+    );
+    let other = dynamic
+        .define_hashed(&registry, "export function route(){ return 8; }\n")
+        .expect("改一个字换名字");
+    assert_ne!(other, name, "内容变了就是另一个脚本");
+
+    // 2) 来源与字节码一起过期：来源回 None（已失效）就不再补编。
+    let dynamic = Dynamic::with_budgets(1, 64 * 1024, 16 * 1024 * 1024);
+    dynamic.set_source_provider(|_| None); // 业务表里那份也过期了
+    let registry = registry_with(dynamic.clone());
+    dynamic
+        .define(&registry, "dyn/gone.js", source)
+        .expect("登记第一条");
+    dynamic
+        .define(&registry, "dyn/newer.js", source)
+        .expect("登记第二条会把第一条顶掉");
+    assert!(dynamic.get("dyn/gone.js").is_none(), "第一条应已被淘汰");
+
+    let runtime = rquickjs::Runtime::new().expect("运行期");
+    registry.install(&runtime);
+    let context = rquickjs::Context::full(&runtime).expect("上下文");
+    match context.with(|ctx| registry.call::<_, i64>(&ctx, "dyn/gone.js", "route", ())) {
+        Err(CallError::MissingScript(name)) => assert_eq!(name, "dyn/gone.js"),
+        other => panic!("过期脚本不该被救活，实际 {other:?}"),
+    }
+
+    // 3) 并发抢同一个名字：只有一个成功，另一个报 AlreadyRegistered。
+    let dynamic = Dynamic::new();
+    let registry = registry_with(dynamic.clone());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let dynamic = dynamic.clone();
+        let registry = Arc::clone(&registry);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            dynamic.define(&registry, "dyn/race.js", source)
+        }));
+    }
+    let outcomes: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("线程"))
+        .collect();
+    let ok = outcomes.iter().filter(|r| r.is_ok()).count();
+    let conflicts = outcomes
+        .iter()
+        .filter(|r| matches!(r, Err(DefineError::AlreadyRegistered { .. })))
+        .count();
+    assert_eq!(
+        (ok, conflicts),
+        (1, 1),
+        "一个成功一个独占冲突，实际 {outcomes:?}"
+    );
+    assert_eq!(dynamic.len(), 1);
 }

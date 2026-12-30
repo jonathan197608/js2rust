@@ -3,7 +3,7 @@
 //! 三条：
 //!
 //! 1. `define_async` 能把脚本登记进表，之后 `call` 取得到；
-//! 2. 幂等与三道门（撞静态条目 / 超单条体积）在异步路上**一样生效**；
+//! 2. 三道门（同名独占 / 撞静态条目 / 超单条体积）在异步路上**一样生效**；
 //! 3. `refill_async` 与 `call_async` 里的自愈走的是异步补编（`set_source_provider` 后
 //!    未登记的脚本能被 `call_async` 直接调到）。
 
@@ -51,18 +51,21 @@ fn define_async_registers_and_is_idempotent() {
             let registry = setup(dynamic.clone());
             let source = "export function hi(){ return 'hi'; }\n";
 
-            let fresh = dynamic
+            dynamic
                 .define_async(&registry, "dyn/hi.js", source)
                 .await
                 .expect("异步登记");
-            assert!(fresh, "第一次是新编译");
             assert!(registry.has("dyn/hi.js"));
 
-            let again = dynamic
+            // 独占语义：同名再登记（同一份源码也一样）必须报错，不静默当成功。
+            let err = dynamic
                 .define_async(&registry, "dyn/hi.js", source)
                 .await
-                .expect("重复登记");
-            assert!(!again, "同名幂等：不重复编译");
+                .expect_err("重复登记必须报错");
+            assert!(
+                matches!(err, DefineError::AlreadyRegistered { ref name } if name == "dyn/hi.js"),
+                "该报 AlreadyRegistered，实际 {err:?}"
+            );
 
             // 登记出来的字节码能真跑
             let runtime = rquickjs::Runtime::new().expect("运行期");
@@ -171,13 +174,12 @@ fn block_on_without_tokio_runtime_does_not_panic() {
     // 1) futures::executor::block_on，完全没有 tokio 运行期（本测试关键路径）
     let dynamic = Dynamic::new();
     let registry = setup(dynamic.clone());
-    let fresh = futures::executor::block_on(async {
+    futures::executor::block_on(async {
         dynamic
             .define_async(&registry, "dyn/noruntime.js", source)
             .await
     })
     .expect("没有 tokio 运行期也要能登记（退回当前线程编译）");
-    assert!(fresh);
 
     // 2) futures::executor::block_on + Handle::enter（运行期活在别处）
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -193,7 +195,7 @@ fn block_on_without_tokio_runtime_does_not_panic() {
             .define_async(&registry2, "dyn/entered.js", source)
             .await
     });
-    assert!(ok.expect("Handle::enter 下应走阻塞池"));
+    ok.expect("Handle::enter 下应走阻塞池");
 
     // 3) tokio 多线程 runtime 的 block_on
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -207,5 +209,5 @@ fn block_on_without_tokio_runtime_does_not_panic() {
             .define_async(&registry3, "dyn/multi.js", source)
             .await
     });
-    assert!(ok.expect("多线程 runtime 下应走阻塞池"));
+    ok.expect("多线程 runtime 下应走阻塞池");
 }

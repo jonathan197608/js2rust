@@ -582,7 +582,8 @@ impl Registry {
         let Some(dynamic) = self.dynamic.as_ref() else {
             return Err(CallError::MissingScript(script.to_string()));
         };
-        // 并发补编同名脚本是安全的：`define` 在锁内二次查重，后到的按幂等处理。
+        // 并发补编同名脚本是安全的：`refill` 撞上别人抢先登记（`AlreadyRegistered`）时
+        // 按「已就位」处理（见 `Dynamic::refill`），自愈不会因为抢输而报错。
         dynamic
             .refill(self, script)
             .map_err(|error| CallError::Refill {

@@ -10,7 +10,10 @@
 //! 1. **动态脚本只能 `import` 静态语料**（含 `[alias]` 裸名）。编译在一次性运行期里做，
 //!    那个运行期只装了静态容器的装载器——动态脚本互相 `import` 在登记阶段就会失败，
 //!    不会留到线上才发现；
-//! 2. **登记是幂等的**：同一个名字重复登记直接返回 `Ok(false)`，不重复编译。
+//! 2. **登记是一次性的**：同名再登记（不管源码是否相同、并发与否）直接报
+//!    [`DefineError::AlreadyRegistered`] —— 脚本在运行期里独占，不允许重新登记。
+//!    内容相同就是同一个脚本（推荐用 [`Dynamic::define_hashed`] 按内容哈希命名），
+//!    内容不同请换名字。
 //!
 //! 淘汰之后同名再调会 `MissingScript`——本 crate 只存字节码、不存源码，补不回来。
 //! 想要「被淘汰也能自己长回来」，就把源码来源挂上去（[`Dynamic::set_source_provider`]）：
@@ -51,6 +54,8 @@ pub enum DefineError {
         bytes: usize,
         limit: usize,
     },
+    /// 同名脚本已经登记过：运行期独占，不允许重新登记（含并发抢同一个名字）。
+    AlreadyRegistered { name: String },
 }
 
 impl std::fmt::Display for DefineError {
@@ -65,6 +70,11 @@ impl std::fmt::Display for DefineError {
             DefineError::TooLarge { name, bytes, limit } => write!(
                 f,
                 "{name} 的源码 {bytes} B 超过动态脚本上限 {limit} B（这么大的脚本请进静态语料）"
+            ),
+            DefineError::AlreadyRegistered { name } => write!(
+                f,
+                "{name} 已经登记过，运行期里独占、不允许重新登记；\
+                 内容没变就用原来的字节码，内容变了请换名字（推荐 `define_hashed` 按内容哈希命名）"
             ),
             DefineError::Budget { name, bytes, limit } => write!(
                 f,
@@ -180,28 +190,20 @@ impl Dynamic {
 
     /// 登记一个动态脚本：**编译一次**成字节码存进来。
     ///
-    /// - 返回 `Ok(true)` 表示新编译并存入；`Ok(false)` 表示同名的已经在表里（幂等，不重复编译）。
+    /// - 返回 `Ok(())` 表示新编译并存入；同名已在表里则 [`DefineError::AlreadyRegistered`]。
     /// - 编译在一次性运行期里做，装载器用 `registry` 的静态条目表——所以脚本里的
     ///   `import "UtilPub"` 这类**静态**依赖都能解析，编不过直接在登记阶段报错。
-    pub fn define(
-        &self,
-        registry: &Registry,
-        name: &str,
-        source: &str,
-    ) -> Result<bool, DefineError> {
-        if !self.precheck(registry, name, source)? {
-            return Ok(false);
-        }
+    pub fn define(&self, registry: &Registry, name: &str, source: &str) -> Result<(), DefineError> {
+        self.precheck(registry, name, source)?;
         let bytecode = registry.compile_one(name, source)?;
         self.insert(name, bytecode)
     }
 
-    /// 登记前的三道门：单条源码体积、同名幂等、撞静态条目。
+    /// 登记前的三道门：单条源码体积、同名已登记、撞静态条目。
     ///
-    /// 返回 `Ok(true)` = 该编了；`Ok(false)` = 同名已在表里（幂等，直接返回不编译）。
     /// 抽出来是为了让同步与异步两条路走**完全一样**的门，异步版不会因为换了个线程
     /// 就漏掉某道检查。
-    fn precheck(&self, registry: &Registry, name: &str, source: &str) -> Result<bool, DefineError> {
+    fn precheck(&self, registry: &Registry, name: &str, source: &str) -> Result<(), DefineError> {
         if source.len() > self.max_source {
             return Err(DefineError::TooLarge {
                 name: name.to_string(),
@@ -210,18 +212,24 @@ impl Dynamic {
             });
         }
         if self.has(name) {
-            return Ok(false);
+            return Err(DefineError::AlreadyRegistered {
+                name: name.to_string(),
+            });
         }
         if registry.is_static(name) {
             return Err(DefineError::NameTaken {
                 name: name.to_string(),
             });
         }
-        Ok(true)
+        Ok(())
     }
 
     /// 编译产物入库：总预算门、并发查重、按登记顺序淘汰。
-    fn insert(&self, name: &str, bytecode: Vec<u8>) -> Result<bool, DefineError> {
+    ///
+    /// **并发抢同一个名字只有一个能成**：谁先落谁算，后到的报
+    /// [`DefineError::AlreadyRegistered`]。这不是「幂等」，是「独占」——业务侧若想
+    /// 容错，只需在拿到这个错误时认为「别人已经装好了」，不能指望自己再写一遍。
+    fn insert(&self, name: &str, bytecode: Vec<u8>) -> Result<(), DefineError> {
         if bytecode.len() > self.max_total {
             return Err(DefineError::Budget {
                 name: name.to_string(),
@@ -234,8 +242,10 @@ impl Dynamic {
 
         let mut inner = self.write();
         if inner.entries.contains_key(name) {
-            // 并发登记同名：谁先落谁算，后到的按幂等处理（等价于「已存在」）。
-            return Ok(false);
+            // 编译期间别人抢先登记了同名：报独占冲突，不静默当成功。
+            return Err(DefineError::AlreadyRegistered {
+                name: name.to_string(),
+            });
         }
         inner.entries.insert(name.to_string(), bytecode);
         inner.order.push_back(name.to_string());
@@ -250,21 +260,21 @@ impl Dynamic {
                 inner.total_bytes -= dropped.len();
             }
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// 按**源码内容哈希**登记：名字取 `dyn/<sha256 前 16 位>.js`，返回 `(名字, 是否新编译)`。
+    /// 按**源码内容哈希**登记：名字取 `dyn/<sha256 前 16 位>.js`，返回这个名字。
     ///
-    /// 改一个字就是新脚本（新名字），不改就是缓存命中——调用方不必自己维护 id，
-    /// 也不会因为「同名不同源」被 `define` 的幂等语义吞掉。
-    pub fn define_hashed(
-        &self,
-        registry: &Registry,
-        source: &str,
-    ) -> Result<(String, bool), DefineError> {
+    /// 动态脚本的**身份就是内容哈希**：改一个字就是另一个脚本（另一个名字），内容不变
+    /// 就是同一个脚本。所以「同名不同源」在哈希命名下根本不存在——这也是业务表按内容
+    /// 哈希存的理由：表里一行 = 一份源码 + 它编出来的字节码，两者同生命周期。
+    ///
+    /// 已登记过同一份内容时会拿到 [`DefineError::AlreadyRegistered`]（独占，不重登记）；
+    /// 业务侧当「已经装好了」处理即可，名字是确定的。
+    pub fn define_hashed(&self, registry: &Registry, source: &str) -> Result<String, DefineError> {
         let name = format!("dyn/{}.js", &crate::sha256::hex(source.as_bytes())[..16]);
-        let fresh = self.define(registry, &name, source)?;
-        Ok((name, fresh))
+        self.define(registry, &name, source)?;
+        Ok(name)
     }
 
     /// 登记一个动态脚本（**异步版**）：编译挪到阻塞线程池，不占 async worker。
@@ -286,10 +296,8 @@ impl Dynamic {
         registry: &Registry,
         name: &str,
         source: &str,
-    ) -> Result<bool, DefineError> {
-        if !self.precheck(registry, name, source)? {
-            return Ok(false);
-        }
+    ) -> Result<(), DefineError> {
+        self.precheck(registry, name, source)?;
         let bytecode = compile_off_thread(
             registry.compile_snapshot(),
             name.to_string(),
@@ -305,10 +313,10 @@ impl Dynamic {
         &self,
         registry: &Registry,
         source: &str,
-    ) -> Result<(String, bool), DefineError> {
+    ) -> Result<String, DefineError> {
         let name = format!("dyn/{}.js", &crate::sha256::hex(source.as_bytes())[..16]);
-        let fresh = self.define_async(registry, &name, source).await?;
-        Ok((name, fresh))
+        self.define_async(registry, &name, source).await?;
+        Ok(name)
     }
 
     /// 挂上源码来源：脚本被淘汰（或被直接按名字调用但还没登记）时，装载器先问它要源码，
@@ -318,8 +326,16 @@ impl Dynamic {
     /// 同名再调只能是 [`crate::CallError::MissingScript`]，调用方得自己重新
     /// `define` + 重试；有了来源，自愈沉在库里，业务侧只写一次 `call`。
     ///
-    /// 约束与 [`Self::define`] 完全相同（同名幂等、撞静态条目拒、编不过当场报），
-    /// 所以「自愈」不会绕开任何校验。返回值仍然是 `()`——注册本身不会失败。
+    /// 契约（与业务表口径对齐）：
+    ///
+    /// - **来源与字节码同生命周期**。本库不缓存源码、也不延长源码的寿命；业务表里那份
+    ///   什么时候过期，来源就该什么时候回 `None`（回 `None` = 这个脚本已经整体失效，
+    ///   于是调用得到 [`crate::CallError::MissingScript`]，而不是把死脚本救活）。
+    /// - 其余门与 [`Self::define`] 完全相同（撞静态条目拒、编不过当场报、单条体积上限），
+    ///   所以「自愈」不会绕开任何校验。
+    /// - 自愈撞上**并发抢同一个名字**（别人也在补编）时按「已就位」处理，不报错——
+    ///   这是 [`Self::define`] 独占语义在自愈路径上的唯一放宽处（见
+    ///   [`crate::Registry::ensure_registered`]）。
     pub fn set_source_provider(
         &self,
         provider: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
@@ -347,7 +363,12 @@ impl Dynamic {
         let Some(source) = provider(name) else {
             return Ok(false);
         };
-        self.define(registry, name, &source)
+        match self.define(registry, name, &source) {
+            Ok(()) => Ok(true),
+            // 自愈路上撞并发（别的线程刚好补编了同名）：目标「已就位」已经达到，不算失败。
+            Err(DefineError::AlreadyRegistered { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// 按需补编（**异步版**）：编译走阻塞线程池，其余与 [`Self::refill`] 一致。
@@ -365,7 +386,12 @@ impl Dynamic {
         let Some(source) = provider(name) else {
             return Ok(false);
         };
-        self.define_async(registry, name, &source).await
+        match self.define_async(registry, name, &source).await {
+            Ok(()) => Ok(true),
+            // 同上：并发自愈撞车按「已就位」处理。
+            Err(DefineError::AlreadyRegistered { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
@@ -448,15 +474,20 @@ mod tests {
     }
 
     #[test]
-    fn define_compiles_once_and_is_idempotent() {
+    fn define_compiles_once_and_refuses_re_registration() {
         let dynamic = Dynamic::new();
         let registry = tiny_registry(dynamic.clone());
         let src = "export function route(a){ return a + 1; }\n";
-        assert!(dynamic.define(&registry, "dyn/a.js", src).expect("登记"));
-        assert!(
-            !dynamic
-                .define(&registry, "dyn/a.js", src)
-                .expect("重复登记")
+        dynamic.define(&registry, "dyn/a.js", src).expect("登记");
+        // 独占语义：同名再登记（哪怕源码一模一样）也要报错，不静默当成功。
+        let err = dynamic
+            .define(&registry, "dyn/a.js", src)
+            .expect_err("重复登记必须报错");
+        assert_eq!(
+            err,
+            DefineError::AlreadyRegistered {
+                name: "dyn/a.js".to_string()
+            }
         );
         assert_eq!(dynamic.len(), 1);
         assert!(dynamic.get("dyn/a.js").is_some());
@@ -629,20 +660,26 @@ mod tests {
     }
 
     #[test]
-    fn define_hashed_gives_distinct_names_and_hits_cache() {
+    fn define_hashed_keys_identity_by_content() {
         let dynamic = Dynamic::new();
         let registry = tiny_registry(dynamic.clone());
-        let (first, fresh_a) = dynamic
+        let first = dynamic
             .define_hashed(&registry, "export function route(){ return 1; }\n")
             .expect("登记");
-        let (again, fresh_b) = dynamic
+        // 同一份内容第二次登记：名字一样（哈希就是身份），但独占语义下报错。
+        let err = dynamic
             .define_hashed(&registry, "export function route(){ return 1; }\n")
-            .expect("再登记");
-        let (other, fresh_c) = dynamic
+            .expect_err("同一份内容再登记也报错");
+        assert_eq!(
+            err,
+            DefineError::AlreadyRegistered {
+                name: first.clone()
+            }
+        );
+        // 改一个字就是另一个脚本（另一个名字）。
+        let other = dynamic
             .define_hashed(&registry, "export function route(){ return 2; }\n")
             .expect("改内容");
-        assert!(fresh_a && !fresh_b && fresh_c);
-        assert_eq!(first, again, "同源同名字（缓存命中）");
         assert_ne!(first, other, "改一个字就是新脚本");
         assert!(first.starts_with("dyn/") && first.ends_with(".js"));
         assert_eq!(dynamic.len(), 2);

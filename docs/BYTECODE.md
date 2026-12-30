@@ -230,18 +230,30 @@ let dynamic = js2rust_bridge::Dynamic::new();
 let registry = js2rust_bridge::Registry::parse_with_dynamic(JS2RUST_BUNDLE, dynamic.clone())?;
 registry.install(&runtime);              // 装载器从此同时认容器条目与动态条目
 
-dynamic.define(&registry, "dyn/a.js", source)?;        // 登记（编译一次，可幂等）
-let (name, fresh) = dynamic.define_hashed(&registry, source)?;  // 名字取内容哈希
+dynamic.define(&registry, "dyn/a.js", source)?;      // 登记（编译一次，一次性）
+let name = dynamic.define_hashed(&registry, source)?; // 名字取内容哈希（推荐）
 let out: i64 = ctx.with(|ctx| registry.call(&ctx, &name, "route", ()))?;
 ```
+
+### 三条存储口径（业务表与库侧同一套）
+
+1. **表按内容哈希存**。动态脚本的**身份就是内容哈希**：`define_hashed` 把名字算成
+   `dyn/<sha256 前 16 位>.js`。改一个字就是另一个脚本（另一个名字），内容不变就是同一个
+   脚本——所以「同名不同源」在哈希命名下不存在，表里一行 = 一份源码 + 它编出来的字节码。
+2. **字节码连源码一起过期**。库侧只存字节码、不存源码、也不延长源码的寿命；业务表里那份
+   什么时候过期，`set_source_provider` 就该什么时候回 `None`（回 `None` = 这个脚本已整体
+   失效 → 调用得到 `MissingScript`，而不是把死脚本救活）。
+3. **独占，不允许重新登记**。同名再登记——不管源码是否相同、是否并发——一律
+   `DefineError::AlreadyRegistered`；并发抢同一个名字只有一个成功，后到的报同一个错。
+   业务侧拿到它当「别人已经装好了」处理即可，不要重写一遍。
 
 四条硬约束，都在代码里钉着（测试同名）：
 
 1. **动态只能 import 静态语料**。登记用一次性运行期 + 只装静态容器的装载器，所以
    `import "UtilPub"`（`[alias]` 裸名）能解析，而动态之间互相 import 在**登记阶段**就失败；
 2. **登记即校验**：语法错、import 解析不到，当场 `DefineError::Compile`，不留到线上；
-3. **名字是精确查表的虚拟模块名**（建议 `dyn/<hash>.js`）。不落磁盘、不装 `FileLoader`，
-   重启后由业务重新登记即可；名字与调用名必须逐字一致，前缀只是约定；
+3. **名字是精确查表的虚拟模块名**（哈希命名是默认姿态 `dyn/<hash>.js`）。不落磁盘、
+   不装 `FileLoader`，重启后由业务重新登记即可；名字与调用名必须逐字一致，前缀只是约定；
 4. **三道门都限流**：条数（默认 256）、单条源码（512 KiB）、整表字节码总预算（16 MiB）。
    `strip_source = false` 会连源码一起存，只按条数限流等于不限——256 × 512 KiB 是 128 MiB。
    超预算按登记顺序淘汰最旧的；单条字节码本身超预算直接 `DefineError::Budget`。
@@ -266,6 +278,8 @@ let out: i64 = ctx.with(|ctx| registry.call(&ctx, "dyn/a.js", "route", ()))?; //
 | --- | --- |
 | 表里已经有 | 不闻不问，直接执行 |
 | 静态容器条目 | 永远不碰来源 |
+| 来源回 `None`（已与源码一起过期） | `CallError::MissingScript`，不救活 |
+| 自愈撞上别人也在补编同名 | 按「已就位」处理，不报 `AlreadyRegistered` |
 | 来源给了源码、编得过 | 补上并执行（业务侧看不到错误） |
 | 来源给 `None` | `CallError::MissingScript(name)`（拼错的名字不会被吞掉） |
 | 来源给了源码、编不过 | `CallError::Refill { name, error }`（当配置/代码问题告警，不要重试） |
@@ -351,5 +365,5 @@ let out: i64 = ctx.async_with(async |ctx| registry.call_async(&ctx, "dyn/a.js", 
 `tokio` 上。不要 tokio 的宿主可以 `default-features = false`，那几条异步入口就不存在
 （同步入口照旧，`call_async` 的补编退回在当前线程上编）。
 
-两道门的口径完全一致：`precheck`（单条体积 / 同名幂等 / 撞静态条目）与 `insert`（总预算 /
-并发查重 / LRU 淘汰）被同步与异步两条路共用，不存在「换了线程就少查一道」。
+两道门的口径完全一致：`precheck`（单条体积 / 同名已登记 / 撞静态条目）与 `insert`（总预算 /
+并发独占 / FIFO 淘汰）被同步与异步两条路共用，不存在「换了线程就少查一道」。
